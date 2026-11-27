@@ -1,0 +1,23 @@
+.idea/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+data/raw/
+data/processed/
+outputs/
+.env
+.env.*
+
+# Local flight source files and private synchronization artifacts
+*.[mM][pP]4
+*.[sS][rR][tT]
+[fF][lL][iI][gG][hH][tT]*.[cC][sS][vV]
+[dD][jJ][iI][fF][lL][iI][gG][hH][tT][rR][eE][cC][oO][rR][dD]*
+[aA][pP][iI].[tT][xX][tT]
+*.local.json
+telemetry_manifest.json
+sync_report.json
