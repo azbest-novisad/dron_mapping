@@ -1,0 +1,73 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Drone Camera GIS Preview</title>
+  <link rel="stylesheet" href="/preview.css">
+  <script type="module" src="/preview.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Drone Camera GIS Preview</h1>
+    <p>Local flight telemetry &middot; Provisional synchronization</p>
+  </header>
+  <main>
+    <section class="map-panel" aria-label="Flight map">
+      <div class="map-header">
+        <div><h2>Flight path</h2><p id="map-status"></p></div>
+        <div class="controls" aria-label="Map controls">
+          <button id="zoom-in" aria-label="Zoom in">+</button>
+          <button id="zoom-out" aria-label="Zoom out">&minus;</button>
+          <button id="fit">Fit route</button>
+        </div>
+      </div>
+      <div class="map-surface">
+        <svg id="map" aria-label="Flight path and time points" viewBox="0 0 1000 650">
+          <g id="route"></g>
+          <g id="markers"></g>
+          <path id="heading" d="M0 -28 L8 -11 L0 -15 L-8 -11 Z" hidden></path>
+        </svg>
+        <span class="north" aria-label="North is up">&#8593; N</span>
+        <p id="map-empty" hidden>No valid GPS positions in the manifest.</p>
+      </div>
+      <div class="map-footer"><span><i class="point-key"></i> Time point</span><span><i class="yaw-key"></i> Aircraft yaw</span><span>Local grid &middot; No basemap</span></div>
+    </section>
+
+    <section class="timeline panel" aria-labelledby="timeline-title">
+      <div class="timeline-header"><h2 id="timeline-title">Video timeline</h2><p id="position"></p></div>
+      <label for="timeline">Select a time point</label>
+      <input type="range" id="timeline" min="0" value="0" step="1">
+      <div class="controls">
+        <button id="previous">Previous</button>
+        <button id="next">Next</button>
+      </div>
+    </section>
+
+    <aside class="panel details" aria-labelledby="details-title">
+      <h2 id="details-title">Selected telemetry</h2>
+      <dl aria-live="polite">
+        <dt>Video time</dt><dd id="seconds"></dd>
+        <dt>Relative height</dt><dd id="relative_height"></dd>
+        <dt>Aircraft yaw</dt><dd id="aircraft_yaw"></dd>
+      </dl>
+      <p class="note">The aircraft arrow assumes yaw increases clockwise from north.</p>
+      <h3>Camera gimbal</h3>
+      <p class="note">Angles use the DJI source convention, with interpolation where applicable. The geographic camera heading is unverified.</p>
+      <dl aria-live="polite">
+        <dt>Yaw</dt><dd id="gimbal_yaw"></dd>
+        <dt>Pitch</dt><dd id="gimbal_pitch"></dd>
+        <dt>Roll</dt><dd id="gimbal_roll"></dd>
+      </dl>
+      <p id="selection-status" aria-live="polite"></p>
+      <section class="quality" aria-labelledby="quality-title">
+        <h3 id="quality-title">Synchronization warnings</h3>
+        <p id="report-status"></p>
+        <ul id="warnings"></ul>
+        <p id="reversal-summary"></p>
+      </section>
+    </aside>
+  </main>
+  <script id="preview-data" type="application/json">__PREVIEW_DATA__</script>
+</body>
+</html>

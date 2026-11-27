@@ -125,6 +125,17 @@ def test_flight_clock_handles_wall_clock_reversal(inputs):
     assert source == "OSD.flyTime"
     assert quality["timestamp_reversals"] == 1
     assert times[:3] == [0, 0.5, 1]
+    _, report = sync.synchronize(*inputs)
+    selected = report["ranked_candidates"][report["selected_candidate_index"]]
+    assert "FLIGHT_TIMESTAMP_REVERSALS" in report["warnings"]
+    previous, current = samples[1:3]
+    assert report["timestamp_reversal_details"] == [{
+        "source_lines": [previous.line, current.line],
+        "flight_elapsed_seconds": [0.5, 1],
+        "wall_clock_delta_seconds": (current.time - previous.time).total_seconds(),
+        "selected_interval_relation": "BEFORE",
+    }]
+    assert current.line < selected["start_source_line"]
 
 
 def test_empty_invalid_fields_and_bad_csv(inputs):

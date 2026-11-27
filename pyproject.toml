@@ -18,5 +18,8 @@ drone-survey = "drone_mapping.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+drone_mapping = ["gis_preview/*.html", "gis_preview/*.css", "gis_preview/*.js"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

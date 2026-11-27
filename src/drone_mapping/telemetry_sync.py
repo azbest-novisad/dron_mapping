@@ -208,6 +208,32 @@ def recording_intervals(samples: list[Sample]) -> list[Interval]:
     return intervals
 
 
+def timestamp_reversal_details(samples: list[Sample], times: list[float],
+                               candidate: dict | None) -> list[dict]:
+    details = []
+    for index, (previous, current) in enumerate(zip(samples, samples[1:]), start=1):
+        if current.time >= previous.time:
+            continue
+        relation = "NO_SELECTED_INTERVAL"
+        if candidate is not None:
+            first, last = candidate["start_source_line"], candidate["end_source_line"]
+            if current.line < first:
+                relation = "BEFORE"
+            elif previous.line >= last:
+                relation = "AFTER"
+            elif current.line == first:
+                relation = "AT_START"
+            else:
+                relation = "WITHIN"
+        details.append({
+            "source_lines": [previous.line, current.line],
+            "flight_elapsed_seconds": [times[index - 1], times[index]],
+            "wall_clock_delta_seconds": (current.time - previous.time).total_seconds(),
+            "selected_interval_relation": relation,
+        })
+    return details
+
+
 def interpolate(samples: list[Sample], times: list[float], target: float, max_gap: float) -> dict | None:
     right = bisect_left(times, target)
     if right < len(times) and math.isclose(times[right], target, rel_tol=0, abs_tol=1e-7):
@@ -292,6 +318,7 @@ def rank(samples: list[Sample], times: list[float], cues: list[Cue], duration: f
             if metric["count"]:
                 score += metric["median_absolute"] / scale
         candidates.append({
+            "start_source_line": samples[start].line, "end_source_line": samples[stop].line,
             "start_timestamp": samples[start].raw_time, "end_timestamp": samples[stop].raw_time,
             "start_offset_seconds": offset, "end_offset_seconds": times[stop],
             "duration_seconds": times[stop] - offset,
@@ -444,6 +471,7 @@ def synchronize(video: Path, srt: Path, flight_csv: Path, *,
         **common, "warnings": warnings, "flight_csv_quality": quality,
         "flight_clock_origin": samples[0].raw_time,
         "flight_clock_source": clock_source,
+        "timestamp_reversal_details": timestamp_reversal_details(samples, times, best),
         "recording_start_hypothesis": recording_start.isoformat() if recording_start else None,
         "max_interpolation_gap_seconds": max_gap, "unmatched_frames": unmatched,
         "selected_candidate_index": 0 if best else None, "ranked_candidates": candidates,
