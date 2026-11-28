@@ -11,6 +11,7 @@ dependencies = ["shapely>=2.0,<3", "pyproj>=3.6,<4"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
+orthophoto = ["rasterio>=1.4,<2", "Pillow>=10,<13"]
 
 [project.scripts]
 drone-survey = "drone_mapping.cli:main"

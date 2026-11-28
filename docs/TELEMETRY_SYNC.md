@@ -66,6 +66,9 @@ mount rotation by comparing projected control points across several frames.
 
 ## Local camera GIS preview
 
+For editing roof outlines and saving GIS links, see the
+[Drone Annotation Workspace v3 operator guide](DRONE_ANNOTATION_WORKSPACE.md).
+
 ```powershell
 python -m drone_mapping.camera_gis_preview `
   --manifest 'outputs/private/flight/telemetry_manifest.json' `
@@ -91,9 +94,11 @@ draws Polygon and MultiPolygon features with holes. Select a building by
 clicking it or focusing it and pressing Enter or Space. Coordinates default
 to WGS 84 longitude/latitude. A legacy named GeoJSON CRS is reprojected
 automatically. Use `--objects-crs EPSG:32634` to override the source CRS for
-all layers. Pan by dragging, zoom with the map buttons, and use **Fit map**
-to include the path and buildings. The north-up local equirectangular map
-approximation is suited to short flights and uses no basemap.
+all layers. Pan by dragging, zoom around the cursor with the mouse wheel,
+and use **Fit all** to include the flight, buildings and any loaded imagery.
+The north-up local equirectangular map approximation is suited to short
+flights. See the [workspace guide](DRONE_ANNOTATION_WORKSPACE.md) for local
+orthophoto formats and launch commands.
 
 The aircraft yaw arrow assumes clockwise yaw from north. DJI gimbal angles
 retain the source convention and can be interpolated by synchronization.

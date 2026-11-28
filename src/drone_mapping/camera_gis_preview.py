@@ -3,22 +3,26 @@ from __future__ import annotations
 
 import argparse
 from functools import partial
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 from threading import BoundedSemaphore
 
 from pyproj import CRS, Transformer
 from pyproj.exceptions import ProjError
+from .annotation_workspace import AnnotationWorkspace, RevisionConflict, jpeg_size
+from .orthophoto import Orthophoto
 
 
 FIELDS = ("latitude", "longitude", "relative_height", "aircraft_yaw",
           "gimbal_yaw", "gimbal_pitch", "gimbal_roll")
 ASSETS = Path(__file__).with_name("gis_preview")
-CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
        "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 
 
@@ -91,7 +95,11 @@ def load_objects(path: Path, source_crs: str | None = None) -> list[dict]:
             label = name if isinstance(name, str) and name.strip() else None
             if label is None:
                 label = str(feature_id) if isinstance(feature_id, str) or numeric(feature_id) else f"Object {index}"
-            objects.append({"label": label, "polygons": projected})
+            identity = feature_id if isinstance(feature_id, str) or numeric(feature_id) else geometry
+            key = json.dumps([path.name, identity], sort_keys=True)
+            objects.append({"id": sha256(key.encode()).hexdigest(), "label": label,
+                            "feature_id": feature_id if isinstance(feature_id, str) or numeric(feature_id) else None,
+                            "polygons": projected})
         return objects
     except (OSError, ValueError, KeyError, TypeError, ProjError) as exc:
         raise ValueError(f"Invalid object layer {path.name}: {exc}") from None
@@ -158,16 +166,33 @@ def describe_reversals(report: dict) -> str:
 
 
 class PreviewHandler(BaseHTTPRequestHandler):
-    def __init__(self, *args, routes, video, **kwargs):
+    def __init__(self, *args, routes, video, workspace, orthophoto, **kwargs):
         self.routes = routes
         self.video = video
+        self.workspace = workspace
+        self.orthophoto = orthophoto
         super().__init__(*args, **kwargs)
 
     def do_GET(self) -> None:
-        if self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]:
+        if not self.local_request():
             self.send_error(403)
             return
+        index = self.annotation_index()
+        if index is not None:
+            self.annotation_request(index)
+            return
         entry = self.routes.get(self.path)
+        if entry is None and self.orthophoto is not None:
+            match = re.fullmatch(r"/basemap/(0|[1-9][0-9]{0,8})/(0|[1-9][0-9]{0,8})/(0|[1-9][0-9]{0,8})\.png", self.path)
+            if match:
+                try:
+                    tile = self.orthophoto.tile(*map(int, match.groups()))
+                except (OSError, ValueError, RuntimeError):
+                    self.send_error(500, "Local orthophoto tile unavailable")
+                    return
+                if tile is not None:
+                    self.send_content("image/png", tile)
+                    return
         if entry is None and self.video is not None:
             match = re.fullmatch(r"/frames/(0|[1-9][0-9]{0,8})\.jpg", self.path)
             if match:
@@ -178,6 +203,60 @@ class PreviewHandler(BaseHTTPRequestHandler):
             return
         self.send_content(*entry)
 
+    def local_request(self):
+        return (self.headers.get_all("Host") == [f"127.0.0.1:{self.server.server_port}"]
+                and self.headers.get("Sec-Fetch-Site") not in ("cross-site", "same-site"))
+
+    def annotation_index(self):
+        match = re.fullmatch(r"/annotations/(0|[1-9][0-9]{0,8})", self.path)
+        if self.workspace is not None and match and int(match[1]) < len(self.workspace.times):
+            return int(match[1])
+        return None
+
+    def do_POST(self):
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        if not self.local_request() or self.headers.get_all("Origin") != [origin]:
+            self.send_error(403)
+            return
+        lengths = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding"):
+            self.send_error(415)
+            return
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,7}", lengths[0]) or int(lengths[0]) > 2_000_000:
+            self.send_error(413)
+            return
+        self.connection.settimeout(10)
+        try:
+            body = self.rfile.read(int(lengths[0]))
+        except TimeoutError:
+            self.send_error(408)
+            return
+        index = self.annotation_index()
+        if index is None:
+            self.send_error(404)
+        elif self.headers.get_all("Content-Type") != ["application/json"]:
+            self.send_error(415)
+        else:
+            self.annotation_request(index, body)
+
+    def annotation_request(self, index, body=None):
+        try:
+            if body is None:
+                data = self.workspace.load(index)
+            else:
+                frame_key = f"{self.workspace.recording_id}/{self.workspace.times[index]}"
+                if self.headers.get_all("X-Workspace-Frame") != [frame_key]:
+                    raise RevisionConflict("The active frame changed. Reopen the workspace.")
+                data = self.workspace.save(index, json.loads(body))
+            status = 200
+        except RevisionConflict as exc:
+            status, data = 409, {"error": str(exc)}
+        except (ValueError, RecursionError) as exc:
+            status, data = 400, {"error": str(exc)}
+        except (OSError, sqlite3.Error):
+            status, data = 500, {"error": "Local annotation storage is unavailable."}
+        self.send_content("application/json", json.dumps(data).encode(), status)
+
     def send_frame(self, index: int) -> None:
         path, ffmpeg, seconds, slots = self.video
         if index >= len(seconds):
@@ -187,11 +266,13 @@ class PreviewHandler(BaseHTTPRequestHandler):
             self.send_error(503)
             return
         try:
+            filters = [] if self.workspace else ["-vf", "scale='min(1280,iw)':-2"]
+            rotation = ["-noautorotate"] if self.workspace else []
             result = subprocess.run(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
                  "-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0",
-                 "-ss", f"{seconds[index]:.6f}", "-i", str(path), "-map", "0:v:0",
-                 "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "3",
+                 "-ss", f"{seconds[index]:.6f}", *rotation, "-i", str(path), "-map", "0:v:0",
+                 "-frames:v", "1", *filters, "-q:v", "3",
                  "-c:v", "mjpeg", "-threads", "1", "-f", "image2pipe", "pipe:1"],
                 capture_output=True, timeout=30,
             )
@@ -203,16 +284,23 @@ class PreviewHandler(BaseHTTPRequestHandler):
         if result.returncode or not result.stdout:
             self.send_error(404)
             return
+        if self.workspace:
+            try:
+                self.workspace.dimensions[index] = jpeg_size(result.stdout)
+            except ValueError:
+                self.send_error(500)
+                return
         self.send_content("image/jpeg", result.stdout)
 
-    def send_content(self, content_type: str, content: bytes) -> None:
-        self.send_response(200)
+    def send_content(self, content_type: str, content: bytes, status: int = 200) -> None:
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         try:
@@ -224,8 +312,18 @@ class PreviewHandler(BaseHTTPRequestHandler):
         pass
 
 
-def create_server(preview: dict, port: int, video_path: Path | None = None) -> ThreadingHTTPServer:
+def load_basemap(path: Path, bounds: list[float] | None = None, crs: str | None = None, *,
+                 world_file: Path | None = None) -> Orthophoto:
+    return Orthophoto(path, bounds=bounds, crs=crs, world_file=world_file)
+
+
+def create_server(preview: dict, port: int, video_path: Path | None = None, *,
+                  workspace_directory: Path | None = None,
+                  basemap: Orthophoto | None = None) -> ThreadingHTTPServer:
     video = None
+    workspace = None
+    if workspace_directory is not None and video_path is None:
+        raise ValueError("--workspace requires --video")
     if video_path is not None:
         path = video_path.resolve(strict=True)
         ffmpeg = shutil.which("ffmpeg")
@@ -233,25 +331,48 @@ def create_server(preview: dict, port: int, video_path: Path | None = None) -> T
             raise ValueError("Expected a local MP4 file")
         if ffmpeg is None:
             raise ValueError("FFmpeg is required on PATH to preview MP4 frames")
-        video = (path, ffmpeg, [point["seconds"] for point in preview["points"]], BoundedSemaphore(2))
-    data = json.dumps({**preview, "video_available": video is not None}, allow_nan=False).replace("<", r"\u003c")
-    page = (ASSETS / "index.html").read_text(encoding="utf-8").replace("__PREVIEW_DATA__", data)
+        if workspace_directory is not None:
+            workspace = AnnotationWorkspace(workspace_directory, path, preview)
+        seconds = ([time / 1000 for time in workspace.times] if workspace
+                   else [point["seconds"] for point in preview["points"]])
+        video = (path, ffmpeg, seconds, BoundedSemaphore(2))
+    data = json.dumps({**preview, "video_available": video is not None,
+                       "workspace_enabled": workspace is not None,
+                       "basemap": basemap.metadata if basemap else None,
+                       "recording_id": workspace.recording_id if workspace else None,
+                       "frame_times_ms": workspace.times if workspace else None},
+                      allow_nan=False).replace("<", r"\u003c")
+    page = (ASSETS / "index.html").read_text(encoding="utf-8")
+    page = page.replace("__WORKSPACE_SCRIPT__", '<script defer src="/workspace.js"></script>' if workspace else "")
+    if workspace:
+        page = page.replace("Drone Camera GIS Preview v2", "Drone Annotation Workspace v3.2")
+        page = page.replace("<h1>Drone Camera GIS Preview</h1>", "<h1>Drone Annotation Workspace</h1>")
     routes = {
-        "/": ("text/html; charset=utf-8", page.encode()),
+        "/": ("text/html; charset=utf-8", page.replace("__PREVIEW_DATA__", data).encode()),
         "/preview.css": ("text/css; charset=utf-8", (ASSETS / "preview.css").read_bytes()),
         "/preview.js": ("text/javascript; charset=utf-8", (ASSETS / "preview.js").read_bytes()),
     }
-    return ThreadingHTTPServer(("127.0.0.1", port), partial(PreviewHandler, routes=routes, video=video))
+    if workspace is not None:
+        routes["/workspace.js"] = ("text/javascript; charset=utf-8", (ASSETS / "workspace.js").read_bytes())
+    return ThreadingHTTPServer(
+        ("127.0.0.1", port), partial(PreviewHandler, routes=routes, video=video, workspace=workspace,
+                                      orthophoto=basemap),
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Local DJI camera GIS preview and roof annotation workspace.")
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--report", type=Path, help="Defaults to adjacent sync_report.json when present")
     parser.add_argument("--objects", action="append", type=Path, default=[],
                         help="Local GeoJSON polygon layer (repeat for multiple layers)")
     parser.add_argument("--objects-crs", help="Override the input CRS for all object layers")
+    parser.add_argument("--basemap", type=Path, help="Local GeoTIFF, PNG or JPEG")
+    parser.add_argument("--basemap-bounds", type=float, nargs=4, metavar=("WEST", "SOUTH", "EAST", "NORTH"))
+    parser.add_argument("--basemap-crs", help="PNG/JPEG CRS (longitude first for geographic coordinates)")
+    parser.add_argument("--basemap-world-file", type=Path, help="Local six-line world file for PNG/JPEG")
     parser.add_argument("--video", type=Path, help="Original local MP4 (requires FFmpeg)")
+    parser.add_argument("--workspace", action="store_true", help="Enable local annotation and review")
     parser.add_argument("--port", type=int, default=8766, help="Loopback port (0 chooses a free port)")
     args = parser.parse_args()
     report = args.report
@@ -262,12 +383,18 @@ def main() -> None:
     try:
         preview = load_preview(args.manifest, report, object_paths=args.objects,
                                objects_crs=args.objects_crs, video_path=args.video)
-        with create_server(preview, args.port, args.video) as server:
+        options = {"workspace_directory": Path("outputs/annotation_workspace")} if args.workspace else {}
+        if args.basemap is not None:
+            options["basemap"] = load_basemap(args.basemap, args.basemap_bounds, args.basemap_crs,
+                                              world_file=args.basemap_world_file)
+        elif any(value is not None for value in (args.basemap_bounds, args.basemap_crs, args.basemap_world_file)):
+            raise ValueError("Raster georeference options require --basemap")
+        with create_server(preview, args.port, args.video, **options) as server:
             print(f"Local GIS preview: http://127.0.0.1:{server.server_port}/", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
         pass
-    except (ValueError, OSError, OverflowError) as exc:
+    except (ValueError, OSError, OverflowError, ProjError, sqlite3.Error) as exc:
         parser.error(str(exc))
 
 

@@ -5,35 +5,86 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Drone Camera GIS Preview v2</title>
   <link rel="stylesheet" href="/preview.css">
+  __WORKSPACE_SCRIPT__
   <script type="module" src="/preview.js"></script>
 </head>
 <body>
   <header>
     <h1>Drone Camera GIS Preview</h1>
-    <p>Local flight telemetry &middot; Provisional synchronization</p>
+    <label id="panel-width-control" hidden>Photo panel width
+      <input id="panel-width" type="range" min="50" max="70" value="60">
+    </label>
   </header>
+  <p id="operator-warning" class="operator-warning" role="status">Video and GPS synchronization is provisional. Verify the building before confirming a link.</p>
   <main>
-    <section class="map-panel" aria-label="Flight map">
+    <section class="video-frame panel" aria-labelledby="frame-title">
+      <div class="panel-heading">
+        <h2 id="frame-title">Video frame</h2>
+        <p id="seconds" aria-live="polite"></p>
+      </div>
+      <p id="frame-status" class="note" aria-live="polite">Start the preview with --video to load frames.</p>
+      <div id="frame-image"></div>
+      <div id="annotation-editor" hidden>
+        <div class="controls" aria-label="Photo view">
+          <button id="photo-pan" aria-pressed="false">Pan</button>
+          <button id="photo-fit">Fit photo</button>
+          <button id="photo-actual">1:1</button>
+          <button id="photo-reset">Reset view</button>
+          <button id="photo-rotate-left">Rotate left</button>
+          <button id="photo-rotate-right">Rotate right</button>
+          <button id="photo-rotate-reset">Reset rotation</button>
+          <output id="photo-rotation" aria-live="polite">270°</output>
+        </div>
+        <canvas id="annotation-canvas" aria-label="Video frame and roof outlines"></canvas>
+        <div class="controls" aria-label="Outline editing">
+          <button id="roof-new">New outline</button>
+          <button id="roof-save">Save</button>
+          <button id="roof-cancel">Cancel outline</button>
+          <button id="roof-undo">Undo</button>
+          <button id="roof-redo">Redo</button>
+          <button id="roof-delete">Delete selected</button>
+        </div>
+        <p id="annotation-status" role="status"></p>
+      </div>
+    </section>
+    <section class="map-panel" aria-labelledby="map-title">
       <div class="map-header">
-        <div><h2>Flight path</h2><p id="map-status"></p></div>
+        <div><h2 id="map-title">GIS objects</h2><p id="map-status"></p></div>
         <div class="controls" aria-label="Map controls">
           <button id="zoom-in" aria-label="Zoom in">+</button>
           <button id="zoom-out" aria-label="Zoom out">&minus;</button>
-          <button id="fit">Fit map</button>
+          <button id="fit">Fit all</button>
+          <button id="fit-flight">Fit flight</button>
+          <button id="fit-building">Fit selected building</button>
+          <button id="map-reset">Reset</button>
+        </div>
+        <div class="controls" aria-label="Map layers">
+          <label><input id="show-basemap" type="checkbox" disabled> Orthophoto</label>
+          <label><input id="show-buildings" type="checkbox" checked> Buildings</label>
+          <label><input id="show-flight" type="checkbox" checked> Flight path</label>
+          <label><input id="show-camera" type="checkbox" checked> Camera direction</label>
         </div>
       </div>
       <div class="map-surface">
         <svg id="map" aria-label="Flight path, time points and buildings" viewBox="0 0 1000 650">
+          <g id="basemap"></g>
           <g id="objects"></g>
           <g id="route"></g>
           <g id="markers"></g>
           <path id="heading" d="M0 -28 L8 -11 L0 -15 L-8 -11 Z" hidden></path>
+          <path id="camera-direction" d="M0 -44 L7 -32 L0 -36 L-7 -32 Z" hidden></path>
         </svg>
         <span class="north" aria-label="North is up">&#8593; N</span>
         <p id="map-empty" hidden>No valid GPS positions or building outlines.</p>
       </div>
-      <div class="map-footer"><span><i class="point-key"></i> Time point</span><span><i class="yaw-key"></i> Aircraft yaw</span><span>Local grid &middot; No basemap</span></div>
-      <p class="object-details" aria-live="polite">Building <strong id="object-status"></strong></p>
+      <div class="map-footer"><span><i class="point-key"></i> Time point</span><span><i class="yaw-key"></i> Aircraft yaw</span><span><i class="camera-key"></i> Experimental camera heading</span></div>
+      <div class="object-details">
+        <p id="basemap-status" class="note" role="status"></p>
+        <p id="object-status" aria-live="polite"></p>
+        <p id="object-id" class="note"></p>
+        <p id="object-source-id" class="note" hidden></p>
+        <p id="selection-status" class="operator-warning" aria-live="polite"></p>
+      </div>
     </section>
 
     <section class="timeline panel" aria-labelledby="timeline-title">
@@ -44,17 +95,34 @@
         <button id="previous">Previous</button>
         <button id="next">Next</button>
       </div>
-      <section class="video-frame" aria-labelledby="frame-title">
-        <h3 id="frame-title">Video frame</h3>
-        <p id="frame-status" class="note" aria-live="polite">Start the preview with --video to load frames.</p>
-        <div id="frame-image"></div>
-      </section>
+    </section>
+    <section id="annotation-list" class="panel" aria-label="Roof annotations" hidden>
+          <fieldset id="annotation-controls" disabled>
+            <legend>Roof annotations</legend>
+            <label>Outline <select id="roof-select"></select></label>
+            <label>Material <select id="roof-material">
+              <option value="unknown">Unknown</option>
+              <option value="visually_suspected_fibre_cement">Visually suspected fibre cement</option>
+              <option value="other">Other</option>
+            </select></label>
+            <label>Review status <select id="roof-review">
+              <option value="draft">Draft</option><option value="submitted">Submitted</option>
+              <option value="approved">Approved</option><option value="needs_changes">Needs changes</option>
+            </select></label>
+            <p class="note">Visual assessment cannot confirm asbestos.</p>
+            <p id="roof-link"></p>
+            <div class="controls">
+              <button id="roof-propose">Propose map selection</button>
+              <button id="roof-confirm">Confirm GIS link</button>
+              <button id="roof-unlink">Remove link</button>
+              <button id="roof-reload">Reload saved annotations</button>
+            </div>
+          </fieldset>
     </section>
 
-    <aside class="panel details" aria-labelledby="details-title">
-      <h2 id="details-title">Synchronized telemetry</h2>
+    <details class="panel details">
+      <summary>Technical details</summary>
       <dl aria-live="polite">
-        <dt>Video time</dt><dd id="seconds"></dd>
         <dt>Latitude</dt><dd id="latitude"></dd>
         <dt>Longitude</dt><dd id="longitude"></dd>
         <dt>Relative height</dt><dd id="relative_height"></dd>
@@ -73,14 +141,13 @@
         <dl><dt>Heading candidate</dt><dd id="camera-heading"></dd></dl>
         <p class="note">Unvalidated. This assumes gimbal yaw is already absolute and measured clockwise from true north. Mount alignment and the DJI reference frame need verification.</p>
       </section>
-      <p id="selection-status" aria-live="polite"></p>
       <section class="quality" aria-labelledby="quality-title">
         <h3 id="quality-title">Synchronization warnings</h3>
         <p id="report-status"></p>
         <ul id="warnings"></ul>
         <p id="reversal-summary"></p>
       </section>
-    </aside>
+    </details>
   </main>
   <script id="preview-data" type="application/json">__PREVIEW_DATA__</script>
 </body>
