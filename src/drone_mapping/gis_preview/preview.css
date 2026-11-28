@@ -39,7 +39,13 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(18rem, 23rem)
 #map { width: 100%; height: clamp(20rem, 58vh, 46rem); display: block; cursor: grab; touch-action: none; }
 #map.dragging { cursor: grabbing; }
 #map-empty { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); text-align: center; pointer-events: none; }
-#route path { stroke: #50c7b8; stroke-width: 2; fill: none; vector-effect: non-scaling-stroke; }
+#route path { stroke: #50c7b8; stroke-width: 2; fill: none; vector-effect: non-scaling-stroke; pointer-events: none; }
+.object { fill: #7794d363; stroke: #abbef5; stroke-width: 1.5; vector-effect: non-scaling-stroke; cursor: pointer; }
+.object.selected, .object:focus-visible { fill: #ffc47770; stroke: var(--amber); stroke-width: 3; }
+.object-details { border-top: 1px solid var(--line); padding: .75rem 1.2rem; overflow-wrap: anywhere; }
+.object-details strong { margin-left: .5rem; font-weight: 500; color: var(--muted); }
+.video-frame { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: 1rem; }
+#frame-image img { display: block; width: 100%; height: auto; margin-top: .65rem; border-radius: .4rem; }
 .marker { cursor: pointer; }
 .marker circle { fill: var(--cyan); stroke: #101b29; stroke-width: 2; vector-effect: non-scaling-stroke; }
 .marker.selected circle, .marker:focus-visible circle { fill: #fff; stroke: var(--amber); stroke-width: 3; }

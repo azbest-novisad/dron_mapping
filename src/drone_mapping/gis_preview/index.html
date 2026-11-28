@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Drone Camera GIS Preview</title>
+  <title>Drone Camera GIS Preview v2</title>
   <link rel="stylesheet" href="/preview.css">
   <script type="module" src="/preview.js"></script>
 </head>
@@ -19,19 +19,21 @@
         <div class="controls" aria-label="Map controls">
           <button id="zoom-in" aria-label="Zoom in">+</button>
           <button id="zoom-out" aria-label="Zoom out">&minus;</button>
-          <button id="fit">Fit route</button>
+          <button id="fit">Fit map</button>
         </div>
       </div>
       <div class="map-surface">
-        <svg id="map" aria-label="Flight path and time points" viewBox="0 0 1000 650">
+        <svg id="map" aria-label="Flight path, time points and buildings" viewBox="0 0 1000 650">
+          <g id="objects"></g>
           <g id="route"></g>
           <g id="markers"></g>
           <path id="heading" d="M0 -28 L8 -11 L0 -15 L-8 -11 Z" hidden></path>
         </svg>
         <span class="north" aria-label="North is up">&#8593; N</span>
-        <p id="map-empty" hidden>No valid GPS positions in the manifest.</p>
+        <p id="map-empty" hidden>No valid GPS positions or building outlines.</p>
       </div>
       <div class="map-footer"><span><i class="point-key"></i> Time point</span><span><i class="yaw-key"></i> Aircraft yaw</span><span>Local grid &middot; No basemap</span></div>
+      <p class="object-details" aria-live="polite">Building <strong id="object-status"></strong></p>
     </section>
 
     <section class="timeline panel" aria-labelledby="timeline-title">
@@ -42,23 +44,35 @@
         <button id="previous">Previous</button>
         <button id="next">Next</button>
       </div>
+      <section class="video-frame" aria-labelledby="frame-title">
+        <h3 id="frame-title">Video frame</h3>
+        <p id="frame-status" class="note" aria-live="polite">Start the preview with --video to load frames.</p>
+        <div id="frame-image"></div>
+      </section>
     </section>
 
     <aside class="panel details" aria-labelledby="details-title">
-      <h2 id="details-title">Selected telemetry</h2>
+      <h2 id="details-title">Synchronized telemetry</h2>
       <dl aria-live="polite">
         <dt>Video time</dt><dd id="seconds"></dd>
+        <dt>Latitude</dt><dd id="latitude"></dd>
+        <dt>Longitude</dt><dd id="longitude"></dd>
         <dt>Relative height</dt><dd id="relative_height"></dd>
         <dt>Aircraft yaw</dt><dd id="aircraft_yaw"></dd>
       </dl>
       <p class="note">The aircraft arrow assumes yaw increases clockwise from north.</p>
-      <h3>Camera gimbal</h3>
-      <p class="note">Angles use the DJI source convention, with interpolation where applicable. The geographic camera heading is unverified.</p>
+      <h3>DJI gimbal source angles</h3>
+      <p class="note">Angles retain the DJI source convention, with interpolation where applicable.</p>
       <dl aria-live="polite">
         <dt>Yaw</dt><dd id="gimbal_yaw"></dd>
         <dt>Pitch</dt><dd id="gimbal_pitch"></dd>
         <dt>Roll</dt><dd id="gimbal_roll"></dd>
       </dl>
+      <section class="quality" aria-labelledby="camera-title">
+        <h3 id="camera-title">Experimental camera orientation</h3>
+        <dl><dt>Heading candidate</dt><dd id="camera-heading"></dd></dl>
+        <p class="note">Unvalidated. This assumes gimbal yaw is already absolute and measured clockwise from true north. Mount alignment and the DJI reference frame need verification.</p>
+      </section>
       <p id="selection-status" aria-live="polite"></p>
       <section class="quality" aria-labelledby="quality-title">
         <h3 id="quality-title">Synchronization warnings</h3>

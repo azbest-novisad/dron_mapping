@@ -6,12 +6,19 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
+import shutil
+import subprocess
+from threading import BoundedSemaphore
+
+from pyproj import CRS, Transformer
+from pyproj.exceptions import ProjError
 
 
 FIELDS = ("latitude", "longitude", "relative_height", "aircraft_yaw",
           "gimbal_yaw", "gimbal_pitch", "gimbal_roll")
 ASSETS = Path(__file__).with_name("gis_preview")
-CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; "
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
        "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 
 
@@ -29,8 +36,75 @@ def numeric(value: object) -> bool:
     return type(value) in (int, float) and -1e308 <= value <= 1e308
 
 
-def load_preview(manifest_path: Path, report_path: Path | None = None) -> dict:
+def load_objects(path: Path, source_crs: str | None = None) -> list[dict]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(payload, dict) or payload.get("type") != "FeatureCollection":
+            raise ValueError("Expected a GeoJSON FeatureCollection")
+        if source_crs is None and payload.get("crs") is not None:
+            legacy = payload["crs"]
+            if legacy["type"] != "name":
+                raise ValueError("Expected a named CRS or an explicit --objects-crs")
+            source_crs = legacy["properties"]["name"]
+            if not isinstance(source_crs, str) or not source_crs:
+                raise ValueError("Invalid named CRS")
+        transform = Transformer.from_crs(
+            CRS.from_user_input(source_crs or "OGC:CRS84"), "OGC:CRS84", always_xy=True,
+        )
+        features = payload["features"]
+        if not isinstance(features, list):
+            raise ValueError("Expected a features array")
+        objects = []
+        for index, feature in enumerate(features, 1):
+            if feature["type"] != "Feature":
+                raise ValueError("Expected a GeoJSON Feature")
+            geometry = feature["geometry"]
+            if geometry is None or geometry["type"] not in ("Polygon", "MultiPolygon"):
+                continue
+            polygons = geometry["coordinates"]
+            if geometry["type"] == "Polygon":
+                polygons = [polygons]
+            if not isinstance(polygons, list) or not polygons:
+                raise ValueError("Expected a nonempty polygon array")
+            projected = []
+            for polygon in polygons:
+                if not isinstance(polygon, list) or not polygon:
+                    raise ValueError("Expected a polygon exterior ring")
+                rings = []
+                for ring in polygon:
+                    if not isinstance(ring, list) or len(ring) < 4 or ring[0] != ring[-1]:
+                        raise ValueError("Expected a closed polygon ring")
+                    locations = []
+                    for position in ring:
+                        if (not isinstance(position, list) or len(position) < 2
+                                or not all(numeric(value) for value in position[:2])):
+                            raise ValueError("Invalid polygon position")
+                        lon, lat = transform.transform(*position[:2], errcheck=True)
+                        if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+                            raise ValueError("Polygon position is outside geographic bounds")
+                        locations.append([lon, lat])
+                    rings.append(locations)
+                projected.append(rings)
+            properties = feature.get("properties")
+            name = properties.get("name") if isinstance(properties, dict) else None
+            feature_id = feature.get("id")
+            label = name if isinstance(name, str) and name.strip() else None
+            if label is None:
+                label = str(feature_id) if isinstance(feature_id, str) or numeric(feature_id) else f"Object {index}"
+            objects.append({"label": label, "polygons": projected})
+        return objects
+    except (OSError, ValueError, KeyError, TypeError, ProjError) as exc:
+        raise ValueError(f"Invalid object layer {path.name}: {exc}") from None
+
+
+def load_preview(manifest_path: Path, report_path: Path | None = None, *,
+                 object_paths: tuple[Path, ...] = (), objects_crs: str | None = None,
+                 video_path: Path | None = None) -> dict:
     manifest = read_v1(manifest_path)
+    if video_path is not None:
+        source = manifest.get("source_filename")
+        if source is not None and video_path.name != source:
+            raise ValueError("MP4 filename does not match source_filename in the telemetry manifest")
     frames = manifest.get("frames")
     if not isinstance(frames, list) or not frames:
         raise ValueError("Telemetry manifest must contain a nonempty frames array")
@@ -57,7 +131,8 @@ def load_preview(manifest_path: Path, report_path: Path | None = None) -> dict:
     reversal_summary = None
     if "FLIGHT_TIMESTAMP_REVERSALS" in warnings:
         reversal_summary = describe_reversals(report)
-    return {"points": points, "warnings": warnings, "report_available": report is not None,
+    objects = [item for path in object_paths for item in load_objects(path, objects_crs)]
+    return {"points": points, "objects": objects, "warnings": warnings, "report_available": report is not None,
             "reversal_summary": reversal_summary}
 
 
@@ -83,8 +158,9 @@ def describe_reversals(report: dict) -> str:
 
 
 class PreviewHandler(BaseHTTPRequestHandler):
-    def __init__(self, *args, routes, **kwargs):
+    def __init__(self, *args, routes, video, **kwargs):
         self.routes = routes
+        self.video = video
         super().__init__(*args, **kwargs)
 
     def do_GET(self) -> None:
@@ -92,10 +168,44 @@ class PreviewHandler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         entry = self.routes.get(self.path)
+        if entry is None and self.video is not None:
+            match = re.fullmatch(r"/frames/(0|[1-9][0-9]{0,8})\.jpg", self.path)
+            if match:
+                self.send_frame(int(match[1]))
+                return
         if entry is None:
             self.send_error(404)
             return
-        content_type, content = entry
+        self.send_content(*entry)
+
+    def send_frame(self, index: int) -> None:
+        path, ffmpeg, seconds, slots = self.video
+        if index >= len(seconds):
+            self.send_error(404)
+            return
+        if not slots.acquire(blocking=False):
+            self.send_error(503)
+            return
+        try:
+            result = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                 "-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0",
+                 "-ss", f"{seconds[index]:.6f}", "-i", str(path), "-map", "0:v:0",
+                 "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "3",
+                 "-c:v", "mjpeg", "-threads", "1", "-f", "image2pipe", "pipe:1"],
+                capture_output=True, timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            self.send_error(500)
+            return
+        finally:
+            slots.release()
+        if result.returncode or not result.stdout:
+            self.send_error(404)
+            return
+        self.send_content("image/jpeg", result.stdout)
+
+    def send_content(self, content_type: str, content: bytes) -> None:
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
@@ -105,27 +215,43 @@ class PreviewHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
-        self.wfile.write(content)
+        try:
+            self.wfile.write(content)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def log_message(self, format, *args) -> None:
         pass
 
 
-def create_server(preview: dict, port: int) -> ThreadingHTTPServer:
-    data = json.dumps(preview, allow_nan=False).replace("<", r"\u003c")
+def create_server(preview: dict, port: int, video_path: Path | None = None) -> ThreadingHTTPServer:
+    video = None
+    if video_path is not None:
+        path = video_path.resolve(strict=True)
+        ffmpeg = shutil.which("ffmpeg")
+        if path.suffix.lower() != ".mp4" or not path.is_file():
+            raise ValueError("Expected a local MP4 file")
+        if ffmpeg is None:
+            raise ValueError("FFmpeg is required on PATH to preview MP4 frames")
+        video = (path, ffmpeg, [point["seconds"] for point in preview["points"]], BoundedSemaphore(2))
+    data = json.dumps({**preview, "video_available": video is not None}, allow_nan=False).replace("<", r"\u003c")
     page = (ASSETS / "index.html").read_text(encoding="utf-8").replace("__PREVIEW_DATA__", data)
     routes = {
         "/": ("text/html; charset=utf-8", page.encode()),
         "/preview.css": ("text/css; charset=utf-8", (ASSETS / "preview.css").read_bytes()),
         "/preview.js": ("text/javascript; charset=utf-8", (ASSETS / "preview.js").read_bytes()),
     }
-    return ThreadingHTTPServer(("127.0.0.1", port), partial(PreviewHandler, routes=routes))
+    return ThreadingHTTPServer(("127.0.0.1", port), partial(PreviewHandler, routes=routes, video=video))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--report", type=Path, help="Defaults to adjacent sync_report.json when present")
+    parser.add_argument("--objects", action="append", type=Path, default=[],
+                        help="Local GeoJSON polygon layer (repeat for multiple layers)")
+    parser.add_argument("--objects-crs", help="Override the input CRS for all object layers")
+    parser.add_argument("--video", type=Path, help="Original local MP4 (requires FFmpeg)")
     parser.add_argument("--port", type=int, default=8766, help="Loopback port (0 chooses a free port)")
     args = parser.parse_args()
     report = args.report
@@ -134,7 +260,9 @@ def main() -> None:
         if adjacent.is_file():
             report = adjacent
     try:
-        with create_server(load_preview(args.manifest, report), args.port) as server:
+        preview = load_preview(args.manifest, report, object_paths=args.objects,
+                               objects_crs=args.objects_crs, video_path=args.video)
+        with create_server(preview, args.port, args.video) as server:
             print(f"Local GIS preview: http://127.0.0.1:{server.server_port}/", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:

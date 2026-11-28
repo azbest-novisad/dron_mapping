@@ -1,5 +1,6 @@
 ﻿const byId = (id) => document.getElementById(id);
-const {points, warnings, report_available, reversal_summary} = JSON.parse(byId("preview-data").textContent);
+const {points, objects, warnings, report_available, reversal_summary, video_available} =
+  JSON.parse(byId("preview-data").textContent);
 const map = byId("map");
 const markers = byId("markers");
 const heading = byId("heading");
@@ -25,32 +26,36 @@ function videoTime(seconds) {
   return [String(hours).padStart(2, "0"), String(minutes).padStart(2, "0"), remainder].join(":");
 }
 
-const origin = points.find((point) => point.latitude !== null);
-const longitudeScale = origin && Math.max(0.000001, Math.cos(origin.latitude * Math.PI / 180));
-let lastLongitude = origin?.longitude;
-let east = 0;
-const positions = points.map((point) => {
-  if (point.latitude === null) return null;
-  const delta = ((point.longitude - lastLongitude + 540) % 360) - 180;
-  east += delta * longitudeScale * 111195;
-  lastLongitude = point.longitude;
-  return [east, (origin.latitude - point.latitude) * 111195];
-});
+const firstPoint = points.find((point) => point.latitude !== null);
+const origin = firstPoint ? [firstPoint.longitude, firstPoint.latitude] : objects[0]?.polygons[0][0][0];
+const longitudeScale = origin && Math.max(0.000001, Math.cos(origin[1] * Math.PI / 180));
+
+function project([lon, lat]) {
+  const delta = ((lon - origin[0] + 540) % 360) - 180;
+  return [delta * longitudeScale * 111195, (origin[1] - lat) * 111195];
+}
+
+const positions = points.map((point) => point.latitude === null ? null : project([point.longitude, point.latitude]));
+const footprints = objects.map(({polygons}) => polygons.map((polygon) => polygon.map((ring) => ring.map(project))));
 
 let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-for (const position of positions) {
-  if (!position) continue;
-  const [x, y] = position;
+function includePosition([x, y]) {
   minX = Math.min(minX, x);
   maxX = Math.max(maxX, x);
   minY = Math.min(minY, y);
   maxY = Math.max(maxY, y);
 }
+positions.filter(Boolean).forEach(includePosition);
+for (const footprint of footprints) {
+  for (const polygon of footprint) {
+    for (const ring of polygon) ring.forEach(includePosition);
+  }
+}
 const scale = origin ? Math.max((maxX - minX) / 830, (maxY - minY) / 485, 0.005) : 1;
-const coordinates = positions.map((position) => position && [
-  500 + (position[0] - (minX + maxX) / 2) / scale,
-  325 + (position[1] - (minY + maxY) / 2) / scale,
-]);
+function mapPosition([x, y]) {
+  return [500 + (x - (minX + maxX) / 2) / scale, 325 + (y - (minY + maxY) / 2) / scale];
+}
+const coordinates = positions.map((position) => position && mapPosition(position));
 let connected = false;
 const path = [];
 for (const position of coordinates) {
@@ -59,12 +64,48 @@ for (const position of coordinates) {
 }
 byId("route").append(svg("path", {d: path.join(" ")}));
 
-let selected = 0;
+let selected = -1;
 let view = [0, 0, 1000, 650];
 const mapped = coordinates.filter(Boolean).length;
 byId("map-status").textContent = mapped + " of " + points.length + " time points mapped";
-byId("map-empty").hidden = mapped > 0;
-fit.disabled = !mapped;
+byId("map-empty").hidden = Boolean(origin);
+fit.disabled = !origin;
+
+function onSelect(element, action) {
+  element.addEventListener("click", action);
+  element.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      action();
+    }
+  });
+}
+
+let selectedObject = null;
+const objectElements = footprints.map((footprint, index) => {
+  const label = objects[index].label;
+  const lines = footprint.flatMap((polygon) => polygon.map((ring) =>
+    "M" + ring.map(mapPosition).map((position) => position.join(" ")).join(" L") + " Z"
+  ));
+  const shape = svg("path", {
+    class: "object", d: lines.join(" "), "fill-rule": "evenodd",
+    role: "button", tabindex: "0", "aria-label": label, "aria-pressed": "false",
+  });
+  const title = svg("title", {});
+  title.textContent = label;
+  shape.append(title);
+  onSelect(shape, () => {
+    selectedObject?.classList.toggle("selected", false);
+    selectedObject?.setAttribute("aria-pressed", "false");
+    selectedObject = shape;
+    shape.classList.toggle("selected", true);
+    shape.setAttribute("aria-pressed", "true");
+    byId("object-status").textContent = label;
+  });
+  return shape;
+});
+for (const shape of objectElements) byId("objects").append(shape);
+byId("object-status").textContent = objects.length ? "Select a building on the map." : "No object layers loaded.";
 
 const markerElements = coordinates.map((position, index) => {
   if (!position) return null;
@@ -73,13 +114,7 @@ const markerElements = coordinates.map((position, index) => {
   const title = svg("title", {});
   title.textContent = label;
   marker.append(title, svg("circle", {r: 6}));
-  marker.addEventListener("click", () => select(index));
-  marker.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      select(index);
-    }
-  });
+  onSelect(marker, () => select(index));
   markers.append(marker);
   return marker;
 });
@@ -87,8 +122,8 @@ const markerElements = coordinates.map((position, index) => {
 function drawMap() {
   const [left, top, width, height] = view;
   map.setAttribute("viewBox", view.join(" "));
-  zoomIn.disabled = !mapped || width <= 125;
-  zoomOut.disabled = !mapped || width >= 4000;
+  zoomIn.disabled = !origin || width <= 125;
+  zoomOut.disabled = !origin || width >= 4000;
   const markerScale = width / 1000;
   markerElements.forEach((marker, index) => {
     if (marker) marker.setAttribute("transform", "translate(" + coordinates[index].join(" ") + ") scale(" + markerScale + ")");
@@ -101,17 +136,49 @@ function drawMap() {
   }
 }
 
+let loadingFrame = false;
+function loadFrame() {
+  if (loadingFrame) return;
+  loadingFrame = true;
+  const index = selected;
+  const time = videoTime(points[index].seconds);
+  const image = document.createElement("img");
+  image.alt = "Video frame at requested time " + time;
+  function finish(loaded) {
+    loadingFrame = false;
+    if (index !== selected) {
+      loadFrame();
+    } else if (loaded) {
+      byId("frame-image").replaceChildren(image);
+      byId("frame-status").textContent = "Requested video time " + time;
+    } else {
+      byId("frame-status").textContent = "Frame unavailable at " + time + ".";
+    }
+  }
+  image.addEventListener("load", () => finish(true));
+  image.addEventListener("error", () => finish(false));
+  image.src = "/frames/" + index + ".jpg";
+}
+
 function select(index) {
-  if (index < 0 || index >= points.length) return;
+  if (index < 0 || index >= points.length || index === selected) return;
   selected = index;
   const point = points[index];
   slider.value = String(index);
   slider.setAttribute("aria-valuetext", videoTime(point.seconds));
   byId("position").textContent = "Point " + (index + 1) + " of " + points.length;
   byId("seconds").textContent = videoTime(point.seconds);
-  for (const field of ["relative_height", "aircraft_yaw", "gimbal_yaw", "gimbal_pitch", "gimbal_roll"]) {
+  for (const field of ["latitude", "longitude", "relative_height", "aircraft_yaw", "gimbal_yaw", "gimbal_pitch", "gimbal_roll"]) {
     const unit = field === "relative_height" ? " m" : "°";
     byId(field).textContent = point[field] === null ? "Unavailable" : point[field] + unit;
+  }
+  const yaw = point.gimbal_yaw;
+  byId("camera-heading").textContent = yaw === null ? "Unavailable"
+    : new Intl.NumberFormat("en", {maximumFractionDigits: 3}).format((yaw % 360 + 360) % 360) + "°";
+  if (video_available) {
+    byId("frame-image").replaceChildren();
+    byId("frame-status").textContent = "Loading frame for " + videoTime(point.seconds) + "…";
+    loadFrame();
   }
   byId("selection-status").textContent = coordinates[index] ? "" : "GPS unavailable at this time point.";
   previous.disabled = index === 0;
@@ -141,7 +208,7 @@ function zoom(factor) {
 
 let drag = null;
 map.addEventListener("pointerdown", (event) => {
-  if (!mapped || event.button !== 0 || drag || event.target.closest(".marker")) return;
+  if (!origin || event.button !== 0 || drag || event.target.closest(".marker, .object")) return;
   const matrix = map.getScreenCTM();
   if (!matrix) return;
   map.setPointerCapture(event.pointerId);

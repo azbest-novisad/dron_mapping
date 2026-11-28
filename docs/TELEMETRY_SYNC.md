@@ -68,25 +68,40 @@ mount rotation by comparing projected control points across several frames.
 
 ```powershell
 python -m drone_mapping.camera_gis_preview `
-  --manifest 'outputs/private/rokov_potok_0858_1s/telemetry_manifest.json' `
-  --report 'outputs/private/rokov_potok_0858_1s/sync_report.json'
+  --manifest 'outputs/private/flight/telemetry_manifest.json' `
+  --video 'data/raw/DJI_0001.MP4' `
+  --objects 'data/raw/buildings.geojson'
 ```
 
 Open the URL printed by the server (default `http://127.0.0.1:8766/`). Stop
-with Ctrl+C. The report flag is optional when `sync_report.json` sits next to
-the manifest. Both flags accept quoted Windows paths with spaces.
+with Ctrl+C. The preview loads an adjacent `sync_report.json` automatically.
+Use `--report` to specify another report. Omit `--video` or `--objects` for a
+telemetry-only preview. All file arguments accept quoted Windows paths.
 
-Click a dot or use the timeline to inspect a requested video seek time. Pan
-by dragging the map, zoom with the map buttons and use **Fit route** to reset
-the view. Missing GPS leaves a break in the path, and the timeline still
-includes that time. The map uses a north-up local equirectangular
-approximation suited to short flights. It works without a basemap or network
-services. The aircraft yaw arrow assumes clockwise yaw from north. The
-gimbal values retain the source convention and can be interpolated by
-synchronization. Camera heading, camera footprint and roof geometry require
-validated rotation conventions and calibration.
+Click a time point or use the slider, **Previous**, or **Next** to update
+the synchronized telemetry and frame. FFmpeg on PATH decodes a JPEG at the
+requested seek time from the original MP4. Actual frame timing is limited by
+the video's frame timestamps and the accuracy of the DJI synchronization.
+Missing GPS leaves a break in the path while the video time remains selectable.
+Keep private layers, videos and sync output under ignored paths such as
+`data/raw/` and `outputs/private/`.
 
-The preview reads the two input files and serves the display data on
-loopback. It does not serve the input files themselves. It preserves warnings
-from older reports, which may lack row-level reversal details. Rerun
-synchronization into a new private directory to add those details.
+Repeat `--objects` for multiple GeoJSON FeatureCollections. The preview
+draws Polygon and MultiPolygon features with holes. Select a building by
+clicking it or focusing it and pressing Enter or Space. Coordinates default
+to WGS 84 longitude/latitude. A legacy named GeoJSON CRS is reprojected
+automatically. Use `--objects-crs EPSG:32634` to override the source CRS for
+all layers. Pan by dragging, zoom with the map buttons, and use **Fit map**
+to include the path and buildings. The north-up local equirectangular map
+approximation is suited to short flights and uses no basemap.
+
+The aircraft yaw arrow assumes clockwise yaw from north. DJI gimbal angles
+retain the source convention and can be interpolated by synchronization.
+The separate experimental heading assumes gimbal yaw is absolute and
+clockwise from true north. Verify the reference frame, axes and signs, mount
+alignment, and camera calibration against independently surveyed control
+points before using the orientation for geographic projection.
+
+The server listens on `127.0.0.1` and serves a fixed set of UI routes and
+numbered JPEG frames. The source files stay on disk and no JPEG files are
+written. Older synchronization reports may lack row-level reversal details.

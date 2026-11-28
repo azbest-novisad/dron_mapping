@@ -1,4 +1,5 @@
 ﻿import http.client
+from contextlib import closing
 import json
 from pathlib import Path
 import shutil
@@ -6,6 +7,7 @@ import subprocess
 from threading import Thread
 
 import pytest
+from pyproj import Transformer
 
 from drone_mapping import camera_gis_preview as gis
 
@@ -79,7 +81,7 @@ def test_cli_loads_companion_report(bundle, monkeypatch, capsys):
     report.rename(manifest.with_name("sync_report.json"))
     calls = []
 
-    def fake_server(preview, port):
+    def fake_server(preview, port, video_path):
         calls.append((preview, port))
         return nullcontext(SimpleNamespace(server_port=port, serve_forever=lambda: None))
 
@@ -125,8 +127,97 @@ def test_private_loopback_http(bundle):
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js needed for browser-script tests")
 def test_timeline_and_map_events(bundle):
+    preview = gis.load_preview(*bundle)
+    preview["objects"] = gis.load_objects(write_json(bundle[0].with_name("buildings.geojson"), object_layer()))
+    preview["video_available"] = True
     result = subprocess.run(
         ["node", str(Path(__file__).with_name("gis_preview_events.cjs")), str(gis.ASSETS / "preview.js")],
-        input=json.dumps(gis.load_preview(*bundle)), text=True, capture_output=True, timeout=10,
+        input=json.dumps(preview), text=True, capture_output=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
+
+
+def object_layer(project=lambda lon, lat: [lon, lat]):
+    shell = [[25.5, 12.51], [25.51, 12.51], [25.51, 12.52], [25.5, 12.51]]
+    hole = [[25.505, 12.512], [25.508, 12.512], [25.508, 12.515], [25.505, 12.512]]
+    other = [[25.51, 12.51], [25.52, 12.51], [25.52, 12.52], [25.51, 12.51]]
+    return {"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"name": "</script><Roof>", "private": "PRIVATE_ATTRIBUTE"},
+         "geometry": {"type": "Polygon", "coordinates": [[project(*p) for p in ring] for ring in (shell, hole)]}},
+        {"type": "Feature", "id": "B-2", "properties": None,
+         "geometry": {"type": "MultiPolygon", "coordinates": [
+             [[project(*p) for p in ring]] for ring in (other, shell)
+         ]}},
+        {"type": "Feature", "geometry": {"type": "Point", "coordinates": project(25.5, 12.5)}},
+    ]}
+
+
+def test_object_layers_reproject_and_preserve_rings(bundle):
+    manifest, _ = bundle
+    layer = write_json(manifest.with_name("buildings.geojson"), object_layer())
+    transformer = Transformer.from_crs("OGC:CRS84", "EPSG:3857", always_xy=True)
+    projected = object_layer(lambda lon, lat: list(transformer.transform(lon, lat)))
+    projected["crs"] = {"type": "name", "properties": {"name": "EPSG:3857"}}
+    projected_path = write_json(manifest.with_name("projected.geojson"), projected)
+    preview = gis.load_preview(manifest, object_paths=(layer, projected_path))
+    assert [item["label"] for item in preview["objects"]] == ["</script><Roof>", "B-2"] * 2
+    first, multi, transformed, _ = preview["objects"]
+    assert len(first["polygons"][0]) == len(multi["polygons"]) == 2
+    for expected, actual in zip(first["polygons"][0], transformed["polygons"][0]):
+        for expected_position, actual_position in zip(expected, actual):
+            assert actual_position == pytest.approx(expected_position)
+    assert "PRIVATE_ATTRIBUTE" not in json.dumps(preview)
+    projected.pop("crs")
+    write_json(projected_path, projected)
+    with pytest.raises(ValueError, match="outside geographic bounds"):
+        gis.load_objects(projected_path)
+    assert gis.load_objects(projected_path, "EPSG:3857") == preview["objects"][2:]
+    projected["features"][0]["geometry"]["coordinates"][0].pop()
+    with pytest.raises(ValueError, match="closed polygon ring"):
+        gis.load_objects(write_json(projected_path, projected), "EPSG:3857")
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="FFmpeg needed for MP4 integration test")
+def test_local_video_frames_and_allowlisted_routes(bundle):
+    manifest, report = bundle
+    video = manifest.with_name("private video.mp4")
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=80x48:r=10:d=2",
+        "-f", "lavfi", "-i", "color=blue:s=80x48:r=10:d=2", "-filter_complex", "concat=n=2:v=1:a=0",
+        "-c:v", "mpeg4", str(video),
+    ], check=True, capture_output=True, timeout=15)
+    with pytest.raises(ValueError, match="filename does not match"):
+        gis.load_preview(manifest, video_path=video.with_name("another.mp4"))
+    preview = gis.load_preview(manifest, report, video_path=video)
+    with gis.create_server(preview, 0, video) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            connection = http.client.HTTPConnection(*server.server_address, timeout=10)
+            with closing(connection):
+                for index, dominant in [(0, 0), (2, 2)]:
+                    connection.request("GET", f"/frames/{index}.jpg")
+                    response = connection.getresponse()
+                    assert response.status == 200
+                    assert response.getheader("Content-Type") == "image/jpeg"
+                    assert response.getheader("Cache-Control") == "no-store"
+                    jpeg = response.read()
+                    pixels = subprocess.run([
+                        "ffmpeg", "-v", "error", "-i", "pipe:0", "-frames:v", "1",
+                        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+                    ], input=jpeg, check=True, capture_output=True, timeout=10).stdout
+                    assert pixels[dominant] > 200
+                    assert pixels[2 - dominant] < 40
+                for route in ("/frames/3.jpg", "/frames/4.jpg", "/frames/-1.jpg",
+                              "/frames/%30.jpg", "/frames/0.jpg?file=C:/Windows/win.ini",
+                              "/frames/../preview.js", "/private%20video.mp4", "/buildings.geojson",
+                              "/frames/%2e%2e%2ftelemetry_manifest.json"):
+                    connection.request("GET", route)
+                    response = connection.getresponse()
+                    assert response.status == 404, route
+                    response.read()
+                connection.request("GET", "/frames/0.jpg", headers={"Host": "untrusted.example"})
+                assert connection.getresponse().status == 403
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
