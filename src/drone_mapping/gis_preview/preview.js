@@ -1,6 +1,7 @@
 ﻿const byId = (id) => document.getElementById(id);
 const {points, objects, warnings, report_available, reversal_summary, video_available,
-  workspace_enabled, recording_id, frame_times_ms, basemap} =
+  workspace_enabled, recording_id, frame_times_ms, basemap, playback, object_layers = [],
+  local_objects = [], earth_objects = [], gis_flags = {}} =
   JSON.parse(byId("preview-data").textContent);
 const map = byId("map");
 const markers = byId("markers");
@@ -18,7 +19,11 @@ const showBasemap = byId("show-basemap");
 const showBuildings = byId("show-buildings");
 const showFlight = byId("show-flight");
 const showCamera = byId("show-camera");
-const workspace = workspace_enabled ? window.createAnnotationEditor(objects, recording_id, frame_times_ms) : null;
+const workspace = workspace_enabled ? window.createAnnotationEditor([...objects, ...local_objects, ...earth_objects],
+  recording_id, frame_times_ms) : null;
+let gisEditor, inventory, player;
+let flags = gis_flags;
+let filterCache;
 if (workspace) {
   byId("panel-width-control").hidden = false;
   byId("panel-width").addEventListener("input", (event) => {
@@ -26,6 +31,7 @@ if (workspace) {
     document.documentElement.style.setProperty("--photo-share", width + "%");
   });
 }
+if (!workspace) byId("frame-image").after?.(byId("frame-steps"));
 
 function svg(tag, attributes) {
   const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -43,10 +49,26 @@ function videoTime(seconds) {
 }
 
 const firstPoint = points.find((point) => point.latitude !== null);
+function geometryParts(geometry) {
+  if (!geometry) return [];
+  if (geometry.type === "GeometryCollection") return geometry.geometries.flatMap(geometryParts);
+  return [geometry];
+}
+
+function* vertices(geometry) {
+  for (const {type, coordinates} of geometryParts(geometry)) {
+    if (type === "Point") yield coordinates;
+    else if (type === "LineString") yield* coordinates;
+    else if (type === "Polygon") yield* coordinates.flat();
+  }
+}
 const bounds = basemap?.bounds;
-const origin = bounds ? [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2]
-  : firstPoint ? [firstPoint.longitude, firstPoint.latitude] : objects[0]?.polygons[0][0][0];
-const longitudeScale = origin && Math.max(0.000001, Math.cos(origin[1] * Math.PI / 180));
+let origin = bounds ? [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2]
+  : firstPoint ? [firstPoint.longitude, firstPoint.latitude]
+    : [...objects, ...local_objects].find((object) => object.polygons.length)?.polygons[0][0][0]
+      ?? earth_objects.map((object) => vertices(object.geometry).next().value).find(Boolean);
+const longitudeRatio = ([, latitude]) => Math.max(0.000001, Math.cos(latitude * Math.PI / 180));
+let longitudeScale = origin && longitudeRatio(origin);
 
 function project([lon, lat]) {
   const delta = ((lon - origin[0] + 540) % 360) - 180;
@@ -82,12 +104,18 @@ function* projectedVertices(polygons) {
 }
 const objectBounds = objects.map(({polygons}) =>
   extentOf(projectedVertices(polygons)));
+const localBounds = local_objects.filter(({polygons}) => polygons.length)
+  .map(({polygons}) => extentOf(projectedVertices(polygons)));
+const earthBounds = earth_objects.filter(({geometry}) => geometry)
+  .map(({geometry}) => extentOf(Array.from(vertices(geometry), project)));
 const rasterCorners = bounds && [project([bounds[0], bounds[3]]), project([bounds[2], bounds[1]])];
-const [minX, minY, maxX, maxY] = extentOf(corners([
-  ...objectBounds, ...[flightBounds, rasterCorners?.flat()].filter((extent) => extent?.every(Number.isFinite)),
+let [minX, minY, maxX, maxY] = extentOf(corners([
+  ...objectBounds, ...localBounds, ...earthBounds,
+  ...[flightBounds, rasterCorners?.flat()].filter((extent) => extent?.every(Number.isFinite)),
 ]));
-const scale = origin ? Math.max((maxX - minX) / 830, (maxY - minY) / 485, 0.005) : 1;
-const minViewWidth = 0.5 / scale;
+const mapScale = () => origin ? Math.max((maxX - minX) / 830, (maxY - minY) / 485, 0.005) : 1;
+let scale = mapScale();
+const minViewWidth = () => 0.5 / scale;
 const maxViewWidth = 4000;
 function mapPosition([x, y]) {
   return [500 + (x - (minX + maxX) / 2) / scale, 325 + (y - (minY + maxY) / 2) / scale];
@@ -98,9 +126,11 @@ const rasterBounds = rasterCorners?.map(mapPosition);
 const rasterTiles = new Map();
 showBasemap.disabled = !basemap;
 showBasemap.checked = Boolean(basemap);
-basemapStatus.textContent = "No local basemap. Supply a georeferenced GeoTIFF, PNG or JPEG.";
+basemapStatus.textContent = "Orthophoto unavailable. Restart with --basemap <path-to-georeferenced-GeoTIFF> to enable it.";
+showBasemap.title = basemapStatus.textContent;
 if (basemap) {
   basemapStatus.textContent = "Local orthophoto · " + basemap.source_crs;
+  showBasemap.title = basemapStatus.textContent;
 }
 
 function drawTiles([left, top, right, bottom], pixelsPerUnit) {
@@ -159,10 +189,12 @@ const initialView = [0, 0, 1000, 650];
 let view = initialView;
 const mapped = coordinates.filter(Boolean).length;
 byId("map-status").textContent = mapped + " of " + points.length + " time points mapped";
+byId("layer-errors").textContent = object_layers.flatMap(({name, error, count}) => error
+  ? [name + " · " + error] : count ? [] : [name + " · No polygon features"]).join("\n");
 byId("map-empty").hidden = Boolean(origin);
 fit.disabled = !origin;
 fitFlight.disabled = !mapped;
-showBuildings.disabled = !objects.length;
+showBuildings.disabled = !objects.length && !localBounds.length && !earthBounds.length;
 showFlight.disabled = !mapped;
 showCamera.disabled = !points.some((point, i) => coordinates[i] && point.gimbal_yaw !== null);
 
@@ -180,8 +212,11 @@ function onSelect(element, action) {
 
 let selectedBuilding = null;
 let linkedId = null;
+let linkedGeometry = null;
+let linkedInventory = null;
 const objectGroup = byId("objects");
 const objectElements = new Map();
+const objectBadges = new Map();
 const buildings = objects.map((object, index) => ({
   object, extent: [...mapPosition(objectBounds[index].slice(0, 2)), ...mapPosition(objectBounds[index].slice(2))],
 }));
@@ -196,6 +231,28 @@ function buildingTree(items) {
 }
 
 const tree = buildingTree(buildings.slice());
+const localBuildings = new Map();
+const importedBuildings = new Map();
+let relatedIds = new Set();
+function localBuilding(object) {
+  const [left, top, right, bottom] = extentOf(object.geometry
+    ? Array.from(vertices(object.geometry), project) : projectedVertices(object.polygons));
+  return {object, extent: Number.isFinite(left) ? [...mapPosition([left, top]), ...mapPosition([right, bottom])] : null};
+}
+for (const object of local_objects) localBuildings.set(object.id, localBuilding(object));
+for (const object of earth_objects) importedBuildings.set(object.id, localBuilding(object));
+function updateCounts() {
+  filterCache = null;
+  const available = buildings.length + localBuildings.size + importedBuildings.size;
+  byId("layer-counts").textContent = "OSM " + buildings.length + " · MANUAL " + localBuildings.size
+    + " · IMPORTED / GOOGLE_EARTH " + importedBuildings.size;
+  if (!available && !object_layers.length) {
+    byId("layer-viewport").textContent = "No GIS sources loaded. Use --objects, add a building or import a KML/KMZ.";
+  }
+  const drawable = buildings.length || [...localBuildings.values(), ...importedBuildings.values()].some(({extent}) => extent);
+  byId("fit-gis").disabled = showBuildings.disabled = !drawable;
+}
+updateCounts();
 function intersects([x0, y0, x1, y1], [left, top, right, bottom]) {
   return x1 >= left && x0 <= right && y1 >= top && y0 <= bottom;
 }
@@ -211,7 +268,7 @@ function* visibleBuildings(node, viewport) {
   }
 }
 
-const objectPrompt = objects.length ? "Select a building on the map."
+const objectPrompt = objects.length || workspace ? "Select a building on the map or from the local object list."
   : "GIS linking is unavailable. Load a GeoJSON layer with building polygons.";
 function selectObject(building) {
   const oldShape = objectElements.get(selectedBuilding);
@@ -222,39 +279,133 @@ function selectObject(building) {
   shape?.classList.toggle("selected", true);
   shape?.setAttribute("aria-pressed", "true");
   const object = building?.object;
-  byId("object-status").textContent = object?.label ?? objectPrompt;
-  byId("object-id").textContent = object ? "GIS ID " + object.id : "";
+  objectElements.forEach((element, entry) => {
+    const group = flags[object?.id]?.inventory_id;
+    const selected = entry === building || Boolean(group && group === flags[entry.object.id]?.inventory_id);
+    element.classList.toggle("selected", selected);
+    element.setAttribute("aria-pressed", String(selected));
+  });
+  const label = byId("object-status");
+  label.textContent = object?.label ?? objectPrompt;
+  label.title = object?.label ?? "";
+  const identifier = byId("object-id");
+  identifier.textContent = object ? "GIS ID " + object.id : "";
+  identifier.title = identifier.textContent;
   const source = byId("object-source-id");
-  source.hidden = object?.feature_id == null;
-  source.textContent = source.hidden ? "" : "Feature.id " + object.feature_id;
-  fitBuilding.disabled = !building || !showBuildings.checked;
-  workspace?.chooseObject(object ?? null);
+  source.hidden = !object?.source && object?.feature_id == null;
+  source.textContent = [
+    object?.source && "Source " + object.source,
+    object?.feature_id != null && (object.source_type === "google_earth" ? "Placemark ID " : "Feature.id ") + object.feature_id,
+  ].filter(Boolean).join(" · ");
+  source.title = source.textContent;
+  selectedMapData(object);
+  fitBuilding.disabled = !building?.extent || !showBuildings.checked;
+  if (!inventory?.pairing()) workspace?.chooseObject(object ?? null);
+  gisEditor?.selected(object);
+  inventory?.selected(object);
 }
+
+function selectedMapData(object) {
+  const state = flags[object?.id];
+  byId("object-inventory").textContent = [
+    state?.inventory_id && "Inventory " + state.inventory_id,
+    state?.video_linked && "Video-linked",
+    state?.verified && "Verified evidence",
+  ].filter(Boolean).join(" · ");
+}
+function isLinked(id) {
+  const group = flags[linkedId]?.inventory_id ?? linkedInventory;
+  return id === linkedId || id === linkedGeometry || Boolean(group && group === flags[id]?.inventory_id);
+}
+
 function makeBuilding(building) {
   const {label, polygons, id} = building.object;
   const lines = polygons.flatMap((polygon) => polygon.map((ring) =>
     "M" + ring.map((position) => mapPosition(project(position)).join(" ")).join(" L") + " Z"
   ));
-  const shape = svg("path", {
-    class: "object", d: lines.join(" "), "fill-rule": "evenodd",
+  const imported = importedBuildings.has(id);
+  const attributes = {
+    class: "object", "fill-rule": "evenodd",
     role: "button", tabindex: "0", "aria-label": label, "aria-pressed": String(building === selectedBuilding),
-  });
-  shape.classList.toggle("selected", building === selectedBuilding);
-  shape.classList.toggle("linked", id === linkedId);
+  };
+  const shape = imported ? svg("g", {...attributes, class: "object imported-object"})
+    : svg("path", {...attributes, d: lines.join(" ")});
+  if (imported) {
+    const position = (point) => mapPosition(project(point)).join(" ");
+    for (const {type, coordinates} of geometryParts(building.object.geometry)) {
+      if (type === "Point") shape.append(svg("path", {class: "imported-point", d: "M" + position(coordinates) + " h 0.001"}));
+      if (type === "LineString") shape.append(svg("path", {class: "imported-line", d: "M" + coordinates.map(position).join(" L")}));
+      if (type === "Polygon") shape.append(svg("path", {d: coordinates.map((ring) =>
+        "M" + ring.map(position).join(" L") + " Z").join(" ")}));
+    }
+  }
+  if (localBuildings.has(id)) shape.classList.toggle("local-object", true);
+  shape.classList.toggle("inventory-related", relatedIds.has(id));
+  const selectedGroup = flags[selectedBuilding?.object.id]?.inventory_id;
+  const active = building === selectedBuilding || Boolean(selectedGroup && selectedGroup === flags[id]?.inventory_id);
+  shape.classList.toggle("selected", active);
+  shape.setAttribute("aria-pressed", String(active));
+  shape.classList.toggle("linked", isLinked(id));
+  shape.classList.toggle("has-video", Boolean(flags[id]?.video_linked));
+  shape.classList.toggle("has-evidence", Boolean(flags[id]?.verified));
   const title = svg("title", {});
-  title.textContent = label;
+  title.textContent = [label, id, building.object.source, building.object.feature_id]
+    .filter((value) => value != null).join(" · ");
   shape.append(title);
   onSelect(shape, () => selectObject(building));
   return shape;
 }
 
-function drawBuildings(viewport) {
-  if (!showBuildings.checked) return;
+function filteredBuildings() {
+  if (filterCache) return filterCache;
+  const representatives = new Map();
+  const entries = [...buildings, ...localBuildings.values(), ...importedBuildings.values()];
+  const visible = entries.filter(({object, extent}) => extent && (!inventory || inventory.shown(object, flags[object.id])));
+  // Prefer an available building footprint over a source point or line.
+  const rank = ({object}) => object.polygons.length
+    ? (localBuildings.has(object.id) ? 0 : 1)
+    : geometryParts(object.geometry).some(({type}) => type === "Polygon") ? 2 : 3;
+  for (const entry of visible) {
+    const id = entry.object.id;
+    const group = flags[id]?.inventory_id;
+    if (!group) continue;
+    const existing = representatives.get(group);
+    if (!existing || rank(entry) < rank(existing) ||
+        (rank(entry) === rank(existing) && id < existing.object.id)) representatives.set(group, entry);
+  }
+  filterCache = {visible, representatives};
+  return filterCache;
+}
+
+function forgetShape(building, shape) {
+  shape.remove();
+  objectElements.delete(building);
+  objectBadges.get(building)?.remove();
+  objectBadges.delete(building);
+}
+
+function drawBuildings(viewport, pixelsPerUnit) {
+  if (!showBuildings.checked) {
+    byId("layer-viewport").textContent = "GIS rendering is turned off.";
+    return;
+  }
+  const {representatives} = filteredBuildings();
   const visible = new Set(visibleBuildings(tree, viewport));
+  for (const entry of [...localBuildings.values(), ...importedBuildings.values()]) {
+    if (entry.extent && intersects(entry.extent, viewport)) visible.add(entry);
+  }
+  for (const entry of visible) {
+    const data = flags[entry.object.id];
+    if ((inventory && !inventory.shown(entry.object, data)) ||
+        (data?.inventory_id && representatives.get(data.inventory_id) !== entry)) visible.delete(entry);
+  }
+  const available = buildings.length + localBuildings.size + importedBuildings.size;
+  if (available) byId("layer-viewport").textContent = visible.size
+    ? visible.size + " GIS objects in view"
+    : "No GIS objects in view. Check source filters and use Fit GIS objects.";
   for (const [building, shape] of objectElements) {
     if (!visible.has(building)) {
-      shape.remove();
-      objectElements.delete(building);
+      forgetShape(building, shape);
     }
   }
   for (const building of visible) {
@@ -262,13 +413,25 @@ function drawBuildings(viewport) {
       const shape = makeBuilding(building);
       objectElements.set(building, shape);
       objectGroup.append(shape);
+      const data = flags[building.object.id];
+      if (data?.video_linked || data?.verified) {
+        const [left, top, right] = building.extent;
+        const badge = svg("text", {x: (left + right) / 2, y: top, class: "gis-map-badge"});
+        badge.textContent = [data.video_linked && "V", data.verified && "E"].filter(Boolean).join(" ");
+        byId("gis-badges").append(badge);
+        objectBadges.set(building, badge);
+      }
     }
+    objectBadges.get(building)?.setAttribute("font-size", 12 / pixelsPerUnit);
   }
 }
 
-workspace?.onLink((id) => {
+workspace?.onLink((id, geometry, inventoryId) => {
   linkedId = id;
-  objectElements.forEach((shape, building) => shape.classList.toggle("linked", building.object.id === id));
+  linkedGeometry = geometry;
+  linkedInventory = inventoryId;
+  objectElements.forEach((shape, building) =>
+    shape.classList.toggle("linked", isLinked(building.object.id)));
 });
 selectObject(null);
 
@@ -289,6 +452,7 @@ function drawMap() {
   const [left, top, width, height] = view;
   map.setAttribute("viewBox", view.join(" "));
   const pixelsPerUnit = map.getScreenCTM?.()?.a || 1000 / width;
+  gisEditor?.draw(pixelsPerUnit);
   const rect = map.getBoundingClientRect?.();
   const paddingX = Math.max(0, ((rect?.width ?? 0) / pixelsPerUnit - width) / 2);
   const paddingY = Math.max(0, ((rect?.height ?? 0) / pixelsPerUnit - height) / 2);
@@ -296,10 +460,10 @@ function drawMap() {
   const layerKey = [...viewport, pixelsPerUnit, showBasemap.checked, showBuildings.checked].join(" ");
   if (layerKey !== layerView) {
     drawTiles(viewport, pixelsPerUnit);
-    drawBuildings(viewport);
+    drawBuildings(viewport, pixelsPerUnit);
     layerView = layerKey;
   }
-  zoomIn.disabled = !origin || width <= minViewWidth;
+  zoomIn.disabled = !origin || width <= minViewWidth();
   zoomOut.disabled = !origin || width >= maxViewWidth;
   const markerScale = width / 1000;
   markerElements.forEach((marker, index) => {
@@ -344,25 +508,41 @@ function loadFrame() {
 }
 
 let switchingFrame = false;
-function select(index) {
-  if (switchingFrame || index < 0 || index >= points.length || index === selected) {
+let requestedFrame;
+function select(index, source) {
+  if (switchingFrame) {
+    if (source === "timeline" || source === "video") requestedFrame = {index, source};
+    slider.value = String(selected);
+    player?.pause();
+    return;
+  }
+  if (index < 0 || index >= points.length || index === selected) {
     slider.value = String(Math.max(0, selected));
     return;
   }
   const consent = workspace ? workspace.leave() : true;
-  if (consent === true) showFrame(index);
+  if (consent === true) showFrame(index, source);
   else {
     slider.value = String(selected);
-    if (consent === false) return;
+    if (consent === false) {
+      player?.pause();
+      player?.frame(selected);
+      return;
+    }
     switchingFrame = true;
+    player?.pause();
     consent.then((allowed) => {
-      if (allowed) showFrame(index);
-    }).finally(() => { switchingFrame = false; });
+      if (allowed) {
+        const pending = requestedFrame ?? {index, source};
+        showFrame(pending.index, pending.source);
+      } else player?.frame(selected);
+    }).finally(() => { switchingFrame = false; requestedFrame = null; });
   }
 }
 
-function showFrame(index) {
+function showFrame(index, source) {
   selected = index;
+  player?.frame(index, source === "video");
   if (workspace) selectObject(null);
   const point = points[index];
   slider.value = String(index);
@@ -389,14 +569,6 @@ function showFrame(index) {
     marker.classList.toggle("selected", markerIndex === index);
     marker.setAttribute("aria-pressed", String(markerIndex === index));
   });
-  const marker = markerElements[index];
-  if (marker) {
-    const [x, y] = coordinates[index];
-    const [left, top, width, height] = view;
-    if (x < left || x > left + width || y < top || y > top + height) {
-      view = [x - width / 2, y - height / 2, width, height];
-    }
-  }
   drawMap();
 }
 
@@ -404,7 +576,7 @@ function zoom(factor, anchor) {
   if (!origin) return;
   const [left, top, width, height] = view;
   const [x, y] = anchor ?? [left + width / 2, top + height / 2];
-  const newWidth = Math.min(maxViewWidth, Math.max(minViewWidth, width * factor));
+  const newWidth = Math.min(Math.max(maxViewWidth, width), Math.max(minViewWidth(), width * factor));
   const ratio = newWidth / width;
   view = [x + (left - x) * ratio, y + (top - y) * ratio, newWidth, height * ratio];
   drawMap();
@@ -412,18 +584,24 @@ function zoom(factor, anchor) {
 
 let drag = null;
 let suppressPointerClick = false;
-map.addEventListener("wheel", (event) => {
-  if (!origin || drag || event.ctrlKey || !event.deltaY) return;
+function pointerPosition(event) {
   const matrix = map.getScreenCTM();
-  if (!matrix) return;
-  event.preventDefault();
+  if (!matrix) return null;
   const point = map.createSVGPoint();
   point.x = event.clientX;
   point.y = event.clientY;
-  const anchor = point.matrixTransform(matrix.inverse());
-  zoom(event.deltaY < 0 ? 0.8 : 1.25, [anchor.x, anchor.y]);
+  const result = point.matrixTransform(matrix.inverse());
+  return [result.x, result.y];
+}
+map.addEventListener("wheel", (event) => {
+  if (!origin || drag || event.ctrlKey || !event.deltaY) return;
+  const anchor = pointerPosition(event);
+  if (!anchor) return;
+  event.preventDefault();
+  zoom(event.deltaY < 0 ? 0.8 : 1.25, anchor);
 }, {passive: false});
 map.addEventListener("pointerdown", (event) => {
+  if (gisEditor?.startVertex(event)) return;
   if (!origin || event.button !== 0 || drag) return;
   const matrix = map.getScreenCTM();
   if (!matrix) return;
@@ -456,7 +634,7 @@ map.addEventListener("pointerleave", (event) => {
 });
 
 function fitExtent([left, top, right, bottom]) {
-  const width = Math.max(minViewWidth, (right - left) * 1.35, (bottom - top) * 1.35 / 0.65);
+  const width = Math.max(minViewWidth(), (right - left) * 1.35, (bottom - top) * 1.35 / 0.65);
   const height = width * 0.65;
   view = [(left + right - width) / 2, (top + bottom - height) / 2, width, height];
   drawMap();
@@ -465,8 +643,9 @@ function fitExtent([left, top, right, bottom]) {
 function updateLayers() {
   basemapGroup.setAttribute("visibility", showBasemap.checked ? "visible" : "hidden");
   objectGroup.toggleAttribute("hidden", !showBuildings.checked);
+  byId("gis-badges").toggleAttribute("hidden", !showBuildings.checked);
   byId("route").toggleAttribute("hidden", !showFlight.checked);
-  fitBuilding.disabled = !selectedBuilding || !showBuildings.checked;
+  fitBuilding.disabled = !selectedBuilding?.extent || !showBuildings.checked;
   drawMap();
 }
 
@@ -475,20 +654,36 @@ for (const toggle of [showBasemap, showBuildings, showFlight, showCamera]) {
 }
 slider.max = String(points.length - 1);
 slider.disabled = points.length === 1;
-slider.addEventListener("input", () => select(Number(slider.value)));
+slider.addEventListener("input", () => select(Number(slider.value), "timeline"));
 previous.addEventListener("click", () => select(selected - 1));
 next.addEventListener("click", () => select(selected + 1));
 zoomIn.addEventListener("click", () => zoom(0.625));
 zoomOut.addEventListener("click", () => zoom(1.6));
 fit.addEventListener("click", () => {
-  view = initialView;
-  drawMap();
+  const extra = [...localBuildings.values(), ...importedBuildings.values()].map(({extent}) => extent).filter(Boolean);
+  if (extra.length) fitExtent(extentOf(corners([[0, 0, 1000, 650], ...extra])));
+  else {
+    view = initialView;
+    drawMap();
+  }
 });
 fitFlight.addEventListener("click", () => {
   if (mapped) fitExtent([...mapPosition(flightBounds.slice(0, 2)), ...mapPosition(flightBounds.slice(2))]);
 });
+byId("fit-gis").addEventListener("click", () => {
+  const {visible, representatives} = filteredBuildings();
+  const extents = visible.filter((entry) => {
+    const group = flags[entry.object.id]?.inventory_id;
+    return !group || representatives.get(group) === entry;
+  }).map(({extent}) => extent);
+  if (extents.length) {
+    showBuildings.checked = true;
+    updateLayers();
+    fitExtent(extentOf(corners(extents)));
+  } else byId("layer-viewport").textContent = "Enable a GIS source with geometry to fit it.";
+});
 fitBuilding.addEventListener("click", () => {
-  if (selectedBuilding) fitExtent(selectedBuilding.extent);
+  if (selectedBuilding?.extent) fitExtent(selectedBuilding.extent);
 });
 const resetMap = byId("map-reset");
 resetMap.disabled = !origin;
@@ -518,4 +713,119 @@ for (const warning of warnings) {
   byId("warnings").append(item);
 }
 byId("reversal-summary").textContent = reversal_summary ?? "";
+if (workspace && window.createGisEditor) {
+  gisEditor = window.createGisEditor({
+    map, svg, basemap, hasOrigin: () => Boolean(origin), localObjects: local_objects, pointerPosition,
+    toMap: (point) => mapPosition(project(point)),
+    fromMap: ([x, y]) => {
+      const lon = origin[0] + ((x - 500) * scale + (minX + maxX) / 2) / (longitudeScale * 111195);
+      return [((lon + 540) % 360) - 180, origin[1] - ((y - 325) * scale + (minY + maxY) / 2) / 111195];
+    },
+    dragged: () => suppressPointerClick,
+    select: (id) => {
+      if (!id && !showBuildings.disabled && !showBuildings.checked) {
+        showBuildings.checked = true;
+        updateLayers();
+      }
+      selectObject(localBuildings.get(id) ?? null);
+    },
+    saved: (object) => {
+      localBuildings.set(object.id, localBuilding(object));
+      updateCounts();
+      if (object.polygons.length) {
+        showBuildings.disabled = false;
+        showBuildings.checked = true;
+      }
+      layerView = null;
+      updateLayers();
+      selectObject(localBuildings.get(object.id));
+    },
+  });
+}
+if (workspace && window.createInventoryPanel) {
+  const lookup = new Map(buildings.map((entry) => [entry.object.id, entry]));
+  const find = (id) => importedBuildings.get(id) ?? localBuildings.get(id) ?? lookup.get(id);
+  function setFlags(incoming) {
+    if (JSON.stringify(flags) === JSON.stringify(incoming)) return;
+    flags = incoming;
+    filterCache = null;
+    selectedMapData(selectedBuilding?.object);
+    workspace.mapGroups(flags);
+    for (const [entry, shape] of objectElements) forgetShape(entry, shape);
+    layerView = null;
+  }
+  let flagRequest = 0;
+  async function refreshFlags() {
+    const request = ++flagRequest;
+    try {
+      const response = await fetch("/gis-state");
+      if (!response.ok) return;
+      const state = await response.json();
+      if (flagRequest !== request) return;
+      setFlags(state.flags);
+      drawMap();
+    } catch {
+      // The persisted frame remains available if a layer refresh fails.
+    }
+  }
+  workspace.onPersist(refreshFlags);
+  workspace.mapGroups(flags);
+  inventory = window.createInventoryPanel({
+    imports: earth_objects,
+    selectionDetails: (detail) => workspace.selectionDetails(detail),
+    flagsChanged: refreshFlags,
+    applyState: (state, fitImport = false) => {
+      flagRequest++;
+      setFlags(state.flags);
+      const incoming = state.imported;
+      const located = incoming.filter((obj) => obj.geometry);
+      if (!origin && located.length) {
+        origin = vertices(located[0].geometry).next().value;
+        longitudeScale = longitudeRatio(origin);
+        [minX, minY, maxX, maxY] = extentOf(located.flatMap((obj) => Array.from(vertices(obj.geometry), project)));
+        scale = mapScale();
+        byId("map-empty").hidden = true;
+        fit.disabled = resetMap.disabled = false;
+      }
+      const previousId = selectedBuilding?.object.id;
+      localBuildings.clear();
+      for (const object of state.manual) localBuildings.set(object.id, localBuilding(object));
+      gisEditor?.replaceObjects(state.manual);
+      importedBuildings.clear();
+      for (const object of incoming) importedBuildings.set(object.id, localBuilding(object));
+      workspace.addLabels([...incoming, ...state.manual]);
+      updateCounts();
+      if (fitImport && located.length) {
+        byId("inventory-imported").checked = true;
+        showBuildings.checked = true;
+        fitExtent(extentOf(corners([...importedBuildings.values()].flatMap(({extent}) => extent ? [extent] : []))));
+      }
+      if (previousId) selectObject(find(previousId) ?? null);
+      layerView = null;
+      updateLayers();
+    },
+    select: (id) => selectObject(find(id) ?? null),
+    chooseGeometry: (id, geometry) => {
+      const imported = importedBuildings.get(id)?.object;
+      const other = find(geometry)?.object;
+      if (!imported || !other?.polygons.length) return false;
+      workspace.chooseObject(imported, other);
+      return true;
+    },
+    focus: (id) => {
+      const extent = find(id)?.extent;
+      if (extent) fitExtent(extent);
+    },
+    refresh: () => { filterCache = layerView = null; drawMap(); },
+    highlight: (ids) => {
+      relatedIds = new Set(ids);
+      objectElements.forEach((element, entry) =>
+        element.classList.toggle("inventory-related", relatedIds.has(entry.object.id)));
+    },
+  });
+}
+if (playback && typeof window !== "undefined") {
+  player = window.createPlayback(playback, frame_times_ms?.map((time) => time / 1000)
+    ?? points.map(({seconds}) => seconds), select);
+}
 select(0);

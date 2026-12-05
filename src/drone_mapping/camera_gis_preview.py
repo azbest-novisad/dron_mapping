@@ -6,23 +6,27 @@ from functools import partial
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
 import subprocess
 from threading import BoundedSemaphore
+from urllib.parse import unquote
 
 from pyproj import CRS, Transformer
 from pyproj.exceptions import ProjError
 from .annotation_workspace import AnnotationWorkspace, RevisionConflict, jpeg_size
 from .orthophoto import Orthophoto
+from .google_earth import MAX_SOURCE
+from .inventory_sources import import_uploaded_source
 
 
 FIELDS = ("latitude", "longitude", "relative_height", "aircraft_yaw",
           "gimbal_yaw", "gimbal_pitch", "gimbal_roll")
 ASSETS = Path(__file__).with_name("gis_preview")
-CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'self'; "
        "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 
 
@@ -40,7 +44,7 @@ def numeric(value: object) -> bool:
     return type(value) in (int, float) and -1e308 <= value <= 1e308
 
 
-def load_objects(path: Path, source_crs: str | None = None) -> list[dict]:
+def load_objects(path: Path, source_crs: str | None = None, *, include_original=False) -> list[dict]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(payload, dict) or payload.get("type") != "FeatureCollection":
@@ -97,9 +101,13 @@ def load_objects(path: Path, source_crs: str | None = None) -> list[dict]:
                 label = str(feature_id) if isinstance(feature_id, str) or numeric(feature_id) else f"Object {index}"
             identity = feature_id if isinstance(feature_id, str) or numeric(feature_id) else geometry
             key = json.dumps([path.name, identity], sort_keys=True)
-            objects.append({"id": sha256(key.encode()).hexdigest(), "label": label,
+            obj = {"id": sha256(key.encode()).hexdigest(), "label": label,
+                            "source": path.name,
                             "feature_id": feature_id if isinstance(feature_id, str) or numeric(feature_id) else None,
-                            "polygons": projected})
+                            "polygons": projected}
+            if include_original:
+                obj.update(original_feature=json.dumps(feature, ensure_ascii=False), original_crs=source_crs or "OGC:CRS84")
+            objects.append(obj)
         return objects
     except (OSError, ValueError, KeyError, TypeError, ProjError) as exc:
         raise ValueError(f"Invalid object layer {path.name}: {exc}") from None
@@ -107,7 +115,7 @@ def load_objects(path: Path, source_crs: str | None = None) -> list[dict]:
 
 def load_preview(manifest_path: Path, report_path: Path | None = None, *,
                  object_paths: tuple[Path, ...] = (), objects_crs: str | None = None,
-                 video_path: Path | None = None) -> dict:
+                 video_path: Path | None = None, private_sources=False, report_layer_errors=False) -> dict:
     manifest = read_v1(manifest_path)
     if video_path is not None:
         source = manifest.get("source_filename")
@@ -139,9 +147,19 @@ def load_preview(manifest_path: Path, report_path: Path | None = None, *,
     reversal_summary = None
     if "FLIGHT_TIMESTAMP_REVERSALS" in warnings:
         reversal_summary = describe_reversals(report)
-    objects = [item for path in object_paths for item in load_objects(path, objects_crs)]
+    objects, layers = [], []
+    for path in object_paths:
+        try:
+            records = load_objects(path, objects_crs, include_original=private_sources)
+        except ValueError:
+            if not report_layer_errors:
+                raise
+            layers.append({"name": path.name, "error": "Invalid or unreadable GeoJSON or CRS", "count": 0})
+            continue
+        layers.append({"name": path.name, "count": len(records)})
+        objects.extend(records)
     return {"points": points, "objects": objects, "warnings": warnings, "report_available": report is not None,
-            "reversal_summary": reversal_summary}
+            "reversal_summary": reversal_summary, "object_layers": layers}
 
 
 def describe_reversals(report: dict) -> str:
@@ -166,9 +184,10 @@ def describe_reversals(report: dict) -> str:
 
 
 class PreviewHandler(BaseHTTPRequestHandler):
-    def __init__(self, *args, routes, video, workspace, orthophoto, **kwargs):
+    def __init__(self, *args, routes, video, media, workspace, orthophoto, **kwargs):
         self.routes = routes
         self.video = video
+        self.media = media
         self.workspace = workspace
         self.orthophoto = orthophoto
         super().__init__(*args, **kwargs)
@@ -176,6 +195,15 @@ class PreviewHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if not self.local_request():
             self.send_error(403)
+            return
+        if self.path in self.media:
+            self.send_media()
+            return
+        if self.path == "/gis-objects" and self.workspace is not None:
+            self.gis_request()
+            return
+        if self.path == "/gis-state" and self.workspace is not None:
+            self.gis_request()
             return
         index = self.annotation_index()
         if index is not None:
@@ -201,7 +229,55 @@ class PreviewHandler(BaseHTTPRequestHandler):
         if entry is None:
             self.send_error(404)
             return
-        self.send_content(*entry)
+        try:
+            content = entry() if callable(entry) else entry
+        except (OSError, sqlite3.Error):
+            self.send_error(500, "Local GIS storage is unavailable")
+            return
+        self.send_content(*content)
+
+    def do_HEAD(self):
+        if not self.local_request():
+            self.send_error(403)
+        elif self.path in self.media:
+            self.send_media(head=True)
+        else:
+            self.send_error(404)
+
+    def send_media(self, head=False):
+        try:
+            source = self.media[self.path].open("rb")
+        except OSError:
+            self.send_error(404, "Local video is unavailable")
+            return
+        with source:
+            size = os.fstat(source.fileno()).st_size
+            headers = self.headers.get_all("Range") or []
+            bounds = parse_range(headers, size)
+            if bounds is None:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                remaining = 0
+            else:
+                start, end = bounds
+                remaining = end - start + 1
+                self.send_response(206 if headers else 200)
+                self.send_header("Content-Type", "video/mp4")
+                if headers:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                source.seek(start)
+            self.send_header("Accept-Ranges", "bytes")
+            self.content_headers(remaining)
+            if not head:
+                try:
+                    while remaining:
+                        chunk = source.read(min(remaining, 256 * 1024))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
 
     def local_request(self):
         return (self.headers.get_all("Host") == [f"127.0.0.1:{self.server.server_port}"]
@@ -215,14 +291,25 @@ class PreviewHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         origin = f"http://127.0.0.1:{self.server.server_port}"
+        lengths = self.headers.get_all("Content-Length") or []
+        transfer = self.headers.get("Transfer-Encoding")
+        upload = self.workspace is not None and self.path in ("/earth-import/preview", "/earth-import/apply")
+        limit = MAX_SOURCE if upload else 2_000_000
+        bounded = len(lengths) == 1 and re.fullmatch(r"[0-9]{1,8}", lengths[0]) and int(lengths[0]) <= limit
         if not self.local_request() or self.headers.get_all("Origin") != [origin]:
+            if not transfer and bounded and int(lengths[0]) <= 2_000_000:
+                # Consume the bounded body before closing so Windows clients receive the rejection.
+                self.connection.settimeout(0.5)
+                try:
+                    self.rfile.read(int(lengths[0]))
+                except OSError:
+                    pass
             self.send_error(403)
             return
-        lengths = self.headers.get_all("Content-Length") or []
-        if self.headers.get("Transfer-Encoding"):
+        if transfer:
             self.send_error(415)
             return
-        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,7}", lengths[0]) or int(lengths[0]) > 2_000_000:
+        if not bounded:
             self.send_error(413)
             return
         self.connection.settimeout(10)
@@ -231,13 +318,64 @@ class PreviewHandler(BaseHTTPRequestHandler):
         except TimeoutError:
             self.send_error(408)
             return
+        if len(body) != int(lengths[0]):
+            self.send_error(400)
+            return
+        if upload:
+            if self.headers.get_all("Content-Type") != ["application/octet-stream"]:
+                self.send_error(415)
+            else:
+                self.earth_import(body)
+            return
         index = self.annotation_index()
-        if index is None:
+        gis = self.workspace is not None and self.path in ("/gis-objects", "/inventory-associations", "/gis-recovery")
+        if index is None and not gis:
             self.send_error(404)
         elif self.headers.get_all("Content-Type") != ["application/json"]:
             self.send_error(415)
+        elif gis:
+            self.gis_request(body)
         else:
             self.annotation_request(index, body)
+
+    def earth_import(self, body):
+        try:
+            filename = unquote(self.headers.get("X-Import-Filename", ""), errors="strict")
+            update = self.headers.get("X-Import-Update") == "true"
+            apply = self.path.endswith("/apply")
+            token = self.headers.get("X-Import-Token") if apply else None
+            if apply and (not token or not re.fullmatch(r"[0-9a-f]{64}", token)):
+                raise ValueError("Review the import preview before confirming")
+            operator = unquote(self.headers.get("X-Import-Operator", ""), errors="strict") if apply else None
+            data = import_uploaded_source(self.workspace, filename, body, operator=operator, update=update,
+                                          expect=token, osm=self.workspace.osm.values())
+            if apply:
+                data["state"] = self.workspace.gis_state()
+            status = 200
+        except (ValueError, RecursionError) as exc:
+            status, data = 400, {"error": str(exc)}
+        except (OSError, sqlite3.Error):
+            status, data = 500, {"error": "Private Google Earth storage is unavailable."}
+        self.send_content("application/json", json.dumps(data).encode(), status)
+
+    def gis_request(self, body=None):
+        try:
+            if self.path == "/inventory-associations":
+                data = self.workspace.inventory_details(json.loads(body))
+            elif self.path == "/gis-recovery":
+                data = self.workspace.recovery_request(json.loads(body))
+            elif self.path == "/gis-state":
+                data = self.workspace.gis_state()
+            else:
+                data = self.workspace.load_objects() if body is None else self.workspace.save_object(json.loads(body))
+            status = 200
+        except RevisionConflict as exc:
+            status, data = 409, {"error": str(exc)}
+        except (ValueError, RecursionError) as exc:
+            status, data = 400, {"error": str(exc)}
+        except (OSError, sqlite3.Error):
+            status, data = 500, {"error": "Local GIS storage is unavailable."}
+        self.send_content("application/json", json.dumps(data).encode(), status)
 
     def annotation_request(self, index, body=None):
         try:
@@ -295,18 +433,21 @@ class PreviewHandler(BaseHTTPRequestHandler):
     def send_content(self, content_type: str, content: bytes, status: int = 200) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        self.content_headers(len(content))
+        try:
+            self.wfile.write(content)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def content_headers(self, length):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Content-Length", str(length))
         self.end_headers()
-        try:
-            self.wfile.write(content)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
 
     def log_message(self, format, *args) -> None:
         pass
@@ -317,11 +458,44 @@ def load_basemap(path: Path, bounds: list[float] | None = None, crs: str | None 
     return Orthophoto(path, bounds=bounds, crs=crs, world_file=world_file)
 
 
+def parse_range(headers, size):
+    if not headers:
+        return (0, size - 1)
+    match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", headers[0], re.IGNORECASE)
+    if len(headers) != 1 or not match or not size:
+        return None
+    left, right = match.groups()
+    if not left:
+        return (max(0, size - int(right)), size - 1) if right and int(right) else None
+    start = int(left)
+    end = min(size - 1, int(right)) if right else size - 1
+    return (start, end) if start <= end else None
+
+
+def media_codec(path):
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            result = subprocess.run([ffprobe, "-v", "error", "-protocol_whitelist", "file", "-f", "mov",
+                                     "-enable_drefs", "0", "-select_streams", "v:0",
+                                     "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(path)],
+                                    capture_output=True, text=True, timeout=5)
+            codec = result.stdout.strip()
+            if result.returncode == 0 and re.fullmatch(r"[a-z0-9_]+", codec):
+                return codec
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
 def create_server(preview: dict, port: int, video_path: Path | None = None, *,
                   workspace_directory: Path | None = None,
-                  basemap: Orthophoto | None = None) -> ThreadingHTTPServer:
+                  basemap: Orthophoto | None = None,
+                  preview_video: Path | None = None) -> ThreadingHTTPServer:
     video = None
     workspace = None
+    media = {}
+    playback = None
     if workspace_directory is not None and video_path is None:
         raise ValueError("--workspace requires --video")
     if video_path is not None:
@@ -332,30 +506,59 @@ def create_server(preview: dict, port: int, video_path: Path | None = None, *,
         if ffmpeg is None:
             raise ValueError("FFmpeg is required on PATH to preview MP4 frames")
         if workspace_directory is not None:
-            workspace = AnnotationWorkspace(workspace_directory, path, preview)
+            workspace = AnnotationWorkspace(workspace_directory, path, preview, basemap)
         seconds = ([time / 1000 for time in workspace.times] if workspace
                    else [point["seconds"] for point in preview["points"]])
         video = (path, ffmpeg, seconds, BoundedSemaphore(2))
-    data = json.dumps({**preview, "video_available": video is not None,
-                       "workspace_enabled": workspace is not None,
-                       "basemap": basemap.metadata if basemap else None,
-                       "recording_id": workspace.recording_id if workspace else None,
-                       "frame_times_ms": workspace.times if workspace else None},
-                      allow_nan=False).replace("<", r"\u003c")
+        media["/video.mp4"] = path
+        playback = {"source": "/video.mp4", "codec": media_codec(path), "preview": False}
+    if preview_video is not None:
+        path = preview_video.resolve(strict=True)
+        if video is None or path.suffix.lower() != ".mp4" or not path.is_file():
+            raise ValueError("--preview-video requires the original --video and a local preview MP4")
+        media["/preview-video.mp4"] = path
+        playback = {"source": "/preview-video.mp4", "codec": media_codec(path), "preview": True}
     page = (ASSETS / "index.html").read_text(encoding="utf-8")
-    page = page.replace("__WORKSPACE_SCRIPT__", '<script defer src="/workspace.js"></script>' if workspace else "")
+    page = page.replace("__WORKSPACE_SCRIPT__", (
+        '<script defer src="/workspace.js"></script><script defer src="/gis_editor.js"></script>'
+        '<script defer src="/inventory.js"></script>'
+        if workspace else ""
+    ) + ('<script defer src="/playback.js"></script>' if playback else ""))
     if workspace:
-        page = page.replace("Drone Camera GIS Preview v2", "Drone Annotation Workspace v3.2")
+        page = page.replace("Drone Camera GIS Preview v2", "Drone Annotation Workspace v3.3")
         page = page.replace("<h1>Drone Camera GIS Preview</h1>", "<h1>Drone Annotation Workspace</h1>")
+
+    def render_page():
+        state = workspace.gis_state() if workspace else {"manual": [], "imported": [], "flags": {}}
+        objects = [
+            {**{key: value for key, value in obj.items() if key not in {"original_feature", "original_crs"}},
+             "source": obj.get("source") if workspace else "Local GeoJSON"} for obj in preview["objects"]
+        ]
+        layers = preview.get("object_layers", [])
+        if not workspace:
+            layers = [{**layer, "name": f"GIS layer {index}"} for index, layer in enumerate(layers, 1)]
+        data = json.dumps({**preview, "objects": objects, "object_layers": layers, "video_available": video is not None,
+                           "playback": playback,
+                           "workspace_enabled": workspace is not None,
+                           "local_objects": state["manual"], "earth_objects": state["imported"], "gis_flags": state["flags"],
+                           "basemap": basemap.metadata if basemap else None,
+                           "recording_id": workspace.recording_id if workspace else None,
+                           "frame_times_ms": workspace.times if workspace else None},
+                          allow_nan=False).replace("<", r"\u003c")
+        return "text/html; charset=utf-8", page.replace("__PREVIEW_DATA__", data).encode()
+
     routes = {
-        "/": ("text/html; charset=utf-8", page.replace("__PREVIEW_DATA__", data).encode()),
+        "/": render_page if workspace else render_page(),
         "/preview.css": ("text/css; charset=utf-8", (ASSETS / "preview.css").read_bytes()),
         "/preview.js": ("text/javascript; charset=utf-8", (ASSETS / "preview.js").read_bytes()),
     }
     if workspace is not None:
-        routes["/workspace.js"] = ("text/javascript; charset=utf-8", (ASSETS / "workspace.js").read_bytes())
+        for script in ("workspace.js", "gis_editor.js", "inventory.js"):
+            routes["/" + script] = ("text/javascript; charset=utf-8", (ASSETS / script).read_bytes())
+    if playback:
+        routes["/playback.js"] = ("text/javascript; charset=utf-8", (ASSETS / "playback.js").read_bytes())
     return ThreadingHTTPServer(
-        ("127.0.0.1", port), partial(PreviewHandler, routes=routes, video=video, workspace=workspace,
+        ("127.0.0.1", port), partial(PreviewHandler, routes=routes, video=video, media=media, workspace=workspace,
                                       orthophoto=basemap),
     )
 
@@ -372,6 +575,7 @@ def main() -> None:
     parser.add_argument("--basemap-crs", help="PNG/JPEG CRS (longitude first for geographic coordinates)")
     parser.add_argument("--basemap-world-file", type=Path, help="Local six-line world file for PNG/JPEG")
     parser.add_argument("--video", type=Path, help="Original local MP4 (requires FFmpeg)")
+    parser.add_argument("--preview-video", type=Path, help="Optional compatible local MP4 with the same timeline")
     parser.add_argument("--workspace", action="store_true", help="Enable local annotation and review")
     parser.add_argument("--port", type=int, default=8766, help="Loopback port (0 chooses a free port)")
     args = parser.parse_args()
@@ -382,8 +586,11 @@ def main() -> None:
             report = adjacent
     try:
         preview = load_preview(args.manifest, report, object_paths=args.objects,
-                               objects_crs=args.objects_crs, video_path=args.video)
+                               objects_crs=args.objects_crs, video_path=args.video, private_sources=args.workspace,
+                               report_layer_errors=True)
         options = {"workspace_directory": Path("outputs/annotation_workspace")} if args.workspace else {}
+        if args.preview_video is not None:
+            options["preview_video"] = args.preview_video
         if args.basemap is not None:
             options["basemap"] = load_basemap(args.basemap, args.basemap_bounds, args.basemap_crs,
                                               world_file=args.basemap_world_file)

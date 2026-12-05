@@ -24,6 +24,11 @@
       </div>
       <p id="frame-status" class="note" aria-live="polite">Start the preview with --video to load frames.</p>
       <div id="frame-image"></div>
+      <details id="playback-panel" hidden>
+        <summary>Play or seek video</summary>
+        <video id="video-player" controls preload="metadata" playsinline></video>
+        <p id="playback-status" class="note" role="status"></p>
+      </details>
       <div id="annotation-editor" hidden>
         <div class="controls" aria-label="Photo view">
           <button id="photo-pan" aria-pressed="false">Pan</button>
@@ -34,6 +39,9 @@
           <button id="photo-rotate-right">Rotate right</button>
           <button id="photo-rotate-reset">Reset rotation</button>
           <output id="photo-rotation" aria-live="polite">270°</output>
+        </div>
+        <div class="controls frame-steps" id="frame-steps" aria-label="Frame navigation">
+          <button id="previous">Previous</button><button id="next">Next</button>
         </div>
         <canvas id="annotation-canvas" aria-label="Video frame and roof outlines"></canvas>
         <div class="controls" aria-label="Outline editing">
@@ -55,12 +63,13 @@
           <button id="zoom-out" aria-label="Zoom out">&minus;</button>
           <button id="fit">Fit all</button>
           <button id="fit-flight">Fit flight</button>
-          <button id="fit-building">Fit selected building</button>
+          <button id="fit-gis">Fit GIS objects</button>
+          <button id="fit-building">Fit selected</button>
           <button id="map-reset">Reset</button>
         </div>
         <div class="controls" aria-label="Map layers">
           <label><input id="show-basemap" type="checkbox" disabled> Orthophoto</label>
-          <label><input id="show-buildings" type="checkbox" checked> Buildings</label>
+          <label><input id="show-buildings" type="checkbox" checked> GIS objects</label>
           <label><input id="show-flight" type="checkbox" checked> Flight path</label>
           <label><input id="show-camera" type="checkbox" checked> Camera direction</label>
         </div>
@@ -69,20 +78,105 @@
         <svg id="map" aria-label="Flight path, time points and buildings" viewBox="0 0 1000 650">
           <g id="basemap"></g>
           <g id="objects"></g>
+          <g id="gis-badges" aria-hidden="true"></g>
           <g id="route"></g>
           <g id="markers"></g>
           <path id="heading" d="M0 -28 L8 -11 L0 -15 L-8 -11 Z" hidden></path>
           <path id="camera-direction" d="M0 -44 L7 -32 L0 -36 L-7 -32 Z" hidden></path>
+          <g id="gis-draft"></g>
         </svg>
         <span class="north" aria-label="North is up">&#8593; N</span>
         <p id="map-empty" hidden>No valid GPS positions or building outlines.</p>
       </div>
       <div class="map-footer"><span><i class="point-key"></i> Time point</span><span><i class="yaw-key"></i> Aircraft yaw</span><span><i class="camera-key"></i> Experimental camera heading</span></div>
+      <p class="map-footer note">Solid outline: OSM · Dashed: manual · Dash-dot or marker: Google Earth · V: video-linked · E: verified evidence</p>
       <div class="object-details">
+        <p id="layer-counts" class="note" role="status"></p>
+        <p id="layer-errors" class="operator-warning" role="status"></p>
+        <p id="layer-viewport" class="note"></p>
         <p id="basemap-status" class="note" role="status"></p>
         <p id="object-status" aria-live="polite"></p>
         <p id="object-id" class="note"></p>
         <p id="object-source-id" class="note" hidden></p>
+        <p id="object-inventory" class="note"></p>
+        <section id="inventory-sources" hidden aria-label="Inventory sources">
+          <div class="controls">
+            <label><input id="inventory-osm" type="checkbox" checked> OSM reference</label>
+            <label><input id="inventory-manual" type="checkbox" checked> Manual GIS</label>
+            <label><input id="inventory-imported" type="checkbox" checked> Imported Google Earth</label>
+            <label><input id="inventory-video" type="checkbox" checked> Video-linked</label>
+            <label><input id="inventory-verified" type="checkbox" checked> Verified evidence</label>
+            <label>Google Earth record <select id="inventory-record"></select></label>
+          </div>
+          <details id="earth-import">
+            <summary>Import Google Earth file</summary>
+            <div class="controls">
+              <label>KML/KMZ file <input id="earth-file" type="file" accept=".kml,.kmz"></label>
+              <label><input id="earth-update" type="checkbox"> Update existing source</label>
+              <button id="earth-preview" disabled>Preview import</button>
+              <label>Operator <input id="earth-operator" maxlength="120"></label>
+              <button id="earth-confirm" disabled>Confirm import</button>
+            </div>
+            <p id="earth-status" class="note" role="status"></p>
+            <ul id="earth-issues"></ul>
+          </details>
+          <details id="gis-recovery">
+            <summary>Import history and recovery</summary>
+            <div class="controls">
+              <label>Import batch <select id="recovery-batch"></select></label>
+              <button id="recovery-batch-review" disabled>Preview undo</button>
+              <button id="recovery-delete" disabled>Delete selected GIS record</button>
+              <label>Archived record <select id="recovery-record"></select></label>
+              <button id="recovery-restore" disabled>Preview restore</button>
+            </div>
+            <div id="recovery-impact"></div>
+            <div class="controls" id="recovery-confirm-controls" hidden>
+              <label>Operator <input id="recovery-operator" maxlength="120"></label>
+              <button id="recovery-confirm" disabled>Confirm recovery</button>
+            </div>
+            <p id="recovery-status" class="note" role="status"></p>
+          </details>
+          <p id="inventory-provenance" class="note"></p>
+          <details id="inventory-details" hidden>
+            <summary>Inventory associations</summary>
+            <p id="inventory-description"></p>
+            <div class="controls">
+              <button id="inventory-start">Associate another source</button>
+              <button id="inventory-cancel" hidden>Cancel association</button>
+              <label id="inventory-operator-field" hidden>Operator <input id="inventory-operator" maxlength="120"></label>
+              <button id="inventory-save" hidden>Save association</button>
+            </div>
+            <div id="inventory-related"></div>
+            <div id="inventory-candidates"></div>
+            <p id="inventory-message" role="status"></p>
+          </details>
+        </section>
+        <div id="gis-editor" hidden>
+          <div class="controls">
+            <button id="gis-select">Select building</button>
+            <button id="gis-add">Add building</button>
+            <button id="gis-edit" disabled>Edit local building</button>
+            <label>Local object <select id="gis-local"></select></label>
+          </div>
+          <fieldset id="gis-fields" hidden>
+            <legend>Local GIS object</legend>
+            <p>Click to add vertices. Drag a vertex to move it, or drag elsewhere to pan. Save closes the polygon.</p>
+            <label>Type <select id="gis-type">
+              <option>auxiliary</option><option>garage</option><option>canopy</option><option>other</option>
+            </select></label>
+            <label>Geometry status <select id="gis-quality">
+              <option>approximate</option><option>orthophoto_traced</option><option>independently_verified</option>
+            </select></label>
+            <label>Operator <input id="gis-operator" maxlength="120" required></label>
+            <label>Verification source <input id="gis-evidence" maxlength="500"></label>
+            <div class="controls">
+              <button id="gis-undo">Undo</button><button id="gis-redo">Redo</button>
+              <button id="gis-save">Save</button><button id="gis-pending">Save location pending</button>
+              <button id="gis-cancel">Cancel</button>
+            </div>
+          </fieldset>
+          <p id="gis-message" role="status"></p>
+        </div>
         <p id="selection-status" class="operator-warning" aria-live="polite"></p>
       </div>
     </section>
@@ -91,10 +185,15 @@
       <div class="timeline-header"><h2 id="timeline-title">Video timeline</h2><p id="position"></p></div>
       <label for="timeline">Select a time point</label>
       <input type="range" id="timeline" min="0" value="0" step="1">
-      <div class="controls">
-        <button id="previous">Previous</button>
-        <button id="next">Next</button>
-      </div>
+      <section id="roof-legend" aria-label="Selected annotation" hidden>
+        <h3>Selected annotation</h3>
+        <p id="roof-legend-summary" aria-live="polite">No annotation selected</p>
+        <details id="roof-legend-details" hidden><summary>Full identifiers</summary><p id="roof-legend-ids"></p></details>
+        <div class="controls">
+          <button id="roof-edit" disabled>Edit polygon</button>
+          <button id="roof-change" disabled>Change link</button>
+        </div>
+      </section>
     </section>
     <section id="annotation-list" class="panel" aria-label="Roof annotations" hidden>
           <fieldset id="annotation-controls" disabled>
@@ -111,12 +210,24 @@
             </select></label>
             <p class="note">Visual assessment cannot confirm asbestos.</p>
             <p id="roof-link"></p>
+            <section id="roof-link-workflow" aria-label="Link annotation to inventory" hidden>
+              <p id="roof-link-steps">Select a saved outline, then select a GIS object on the map.</p>
+              <p id="roof-link-canonical" class="note" aria-live="polite"></p>
+              <div class="controls">
+                <label>Operator <input id="roof-link-operator" maxlength="120"></label>
+                <button id="roof-link-object" disabled>Link annotation to object</button>
+                <button id="roof-unlink-object" disabled>Unlink</button>
+              </div>
+            </section>
+            <details>
+              <summary>GIS-only link controls</summary>
             <div class="controls">
               <button id="roof-propose">Propose map selection</button>
               <button id="roof-confirm">Confirm GIS link</button>
               <button id="roof-unlink">Remove link</button>
               <button id="roof-reload">Reload saved annotations</button>
             </div>
+            </details>
           </fieldset>
     </section>
 

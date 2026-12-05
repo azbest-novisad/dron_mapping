@@ -73,7 +73,7 @@ assert.equal(building.attributes["aria-pressed"], "false");
 assert.equal(multi.attributes["aria-pressed"], "true");
 assert.equal(get("object-status").textContent, "B-2");
 assert.match(get("object-id").textContent, /^GIS ID [a-f0-9]{64}$/);
-assert.equal(get("object-source-id").textContent, "Feature.id B-2");
+assert.match(get("object-source-id").textContent, /Source .*Feature.id B-2/);
 
 get("next").fire("click");
 assert.equal(get("position").textContent, "Point 2 of 4");
@@ -165,7 +165,7 @@ const many = Array.from({length: 6000}, (_, index) => {
     polygons: [[[[x, y], [x + .001, y], [x + .001, y + .001], [x, y]]]]};
 });
 openPreview({...preview, objects: [...preview.objects, ...many], basemap: null});
-assert.match(get("basemap-status").textContent, /No local basemap/);
+assert.match(get("basemap-status").textContent, /Orthophoto unavailable.*--basemap/);
 assert.equal(get("show-basemap").disabled, true);
 assert.equal(get("objects").children.length, 6002);
 get("objects").children.find((shape) => shape.attributes["aria-label"] === "B-2").fire("click");

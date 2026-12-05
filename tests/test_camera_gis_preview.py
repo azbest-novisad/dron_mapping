@@ -125,6 +125,23 @@ def test_private_loopback_http(bundle):
             thread.join(timeout=3)
 
 
+def test_layer_diagnostics_keep_valid_layers(bundle):
+    manifest, _ = bundle
+    layer = write_json(manifest.with_name("valid.geojson"), {"type": "FeatureCollection", "features": [{
+        "type": "Feature", "id": "synthetic", "geometry": {
+            "type": "Polygon", "coordinates": [[[25, 12], [26, 12], [26, 13], [25, 12]]],
+        },
+    }]})
+    broken = layer.with_name("bad.geojson")
+    broken.write_text("not GeoJSON", encoding="utf-8")
+    empty = layer.with_name("empty.geojson")
+    empty.write_text('{"type":"FeatureCollection","features":[]}', encoding="utf-8")
+    preview = gis.load_preview(manifest, object_paths=(broken, layer, empty), report_layer_errors=True)
+    assert preview["objects"]
+    assert [item["count"] for item in preview["object_layers"]] == [0, len(preview["objects"]), 0]
+    assert "error" in preview["object_layers"][0] and "error" not in preview["object_layers"][2]
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js needed for browser-script tests")
 def test_timeline_and_map_events(bundle):
     preview = gis.load_preview(*bundle)

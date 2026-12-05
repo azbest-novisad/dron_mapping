@@ -37,6 +37,10 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
   let image, index, revision, records = [], saved = "[]", selected = null;
   let pending = null, saving = null, ready = false, candidate = null, outline = null, drag = null, pan = false;
   let outlineId, linkChanged = () => {};
+  let canonical = null;
+  let editing = null, persisted = () => {};
+  let mapGroups = {};
+  let linkReferences = new Map();
   let undo = [], redo = [], outlineRedo = [], view, size;
   let fitting = true;
   let turn = defaultTurn;
@@ -45,11 +49,14 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     ? [image.naturalHeight, image.naturalWidth] : [image.naturalWidth, image.naturalHeight];
   root.hidden = false;
   get("annotation-list").hidden = false;
+  field("link-workflow").hidden = false;
+  field("legend").hidden = false;
 
   const current = () => records.find(({id}) => id === selected);
   const snapshot = () => ({records, selected});
   const dirty = () => JSON.stringify(records) !== saved;
   const active = () => ready && !pending && !drag;
+  const number = (position) => "#" + String(position + 1).padStart(2, "0");
 
   function draw() {
     if (!image || !view) return;
@@ -83,14 +90,33 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     }
     for (const record of records) trace(record.polygon, true, record.id === selected);
     if (outline) trace(outline, false, true);
+    if (ctx.fillText && records.length) {
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      ctx.font = "bold 12px system-ui";
+      records.forEach((record, i) => {
+        const [x, y] = photoScreen(view, matrix(), record.polygon[0]);
+        const left = Math.max(0, Math.min(width - 32, x + 8));
+        const top = Math.max(0, Math.min(height - 18, y - 22));
+        ctx.fillStyle = record.id === selected ? "#ffc100" : "#18283b";
+        ctx.fillRect(left, top, 32, 18);
+        ctx.fillStyle = record.id === selected ? "#211900" : "#fff";
+        ctx.fillText(number(i), left + 4, top + 13);
+      });
+      ctx.translate(view.x, view.y);
+      ctx.scale(view.scale, view.scale);
+      ctx.transform(...matrix());
+    }
   }
 
   function refresh() {
     const record = current();
     const canEdit = active();
     get("annotation-controls").disabled = !image;
-    field("new").disabled = !canEdit || Boolean(outline);
-    field("cancel").disabled = !canEdit || !outline;
+    field("new").disabled = !canEdit || Boolean(outline || editing);
+    field("cancel").disabled = !canEdit || !(outline || editing);
+    field("cancel").textContent = editing ? "Cancel edit" : "Cancel outline";
+    field("edit").disabled = !canEdit || !record || Boolean(outline || editing);
+    field("change").disabled = !canEdit || !record || Boolean(outline || editing);
     field("undo").disabled = !canEdit || (outline ? !outline.length : !undo.length);
     field("redo").disabled = !canEdit || (outline ? !outlineRedo.length : !redo.length);
     for (const name of ["delete", "material", "review"]) field(name).disabled = !canEdit || !record || Boolean(outline);
@@ -99,17 +125,47 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     field("save").disabled = !canEdit || (outline ? outline.length < 3 : !dirty());
     field("reload").disabled = Boolean(pending || drag);
     const list = field("select");
-    list.disabled = !canEdit || Boolean(outline);
+    list.disabled = !canEdit || Boolean(outline || editing);
     list.replaceChildren(new Option("Select an outline", ""));
-    records.forEach((entry, i) => list.add(new Option("Outline " + (i + 1), entry.id)));
+    records.forEach((entry, i) => list.add(new Option(number(i), entry.id)));
     list.value = selected ?? "";
     field("material").value = record?.material ?? "unknown";
     field("review").value = record?.review_status ?? "draft";
     const linked = record?.gis_object_id;
-    linkChanged(linked);
+    const geometry = record?.gis_geometry_id;
+    const reference = linkReferences.get(record?.id);
+    const inventory = mapGroups[linked]?.inventory_id ?? reference?.inventory_id;
+    linkChanged(linked, geometry, inventory);
+    field("legend-summary").textContent = record
+      ? [number(records.indexOf(record)), "Annotation " + record.id.slice(0, 8),
+        "GIS " + (reference?.feature_id ?? linked ?? "unlinked"),
+        "Inventory " + (inventory ?? "unassigned"), record.link_status].join(" · ")
+      : "No annotation selected";
+    field("legend-details").hidden = !record;
+    field("legend-ids").textContent = record
+      ? ["Annotation " + record.id, linked && "GIS " + linked, inventory && "Inventory " + inventory]
+        .filter(Boolean).join("\n") : "";
     field("link").textContent = (linked
       ? (record.link_status === "confirmed" ? "Confirmed " : "Proposed ") + (labels.get(linked) ?? "Unavailable GIS object")
-      : "No GIS link") + (candidate ? " · Map selection " + candidate.label : "");
+      : "No GIS link") + (geometry ? " · Geometry " + (labels.get(geometry) ?? geometry) : "")
+      + (candidate ? " · Map selection " + candidate.label : "")
+      + (candidate?.geometry ? " · Geometry " + candidate.geometry.label : "");
+    field("link").title = field("link").textContent;
+    const existing = inventory;
+    const inventoryId = canonical?.inventory_id;
+    const conflicts = canonical?.canonical_candidates ?? [];
+    const workflow = field("link-canonical");
+    workflow.textContent = [
+      existing && "Saved inventory ID " + existing,
+      inventoryId && "Selected inventory ID " + inventoryId,
+      canonical && !inventoryId && "Selected GIS source has no canonical inventory object.",
+      conflicts.length && "Other candidates for manual review: " + conflicts.join(", "),
+    ].filter(Boolean).join(" · ");
+    workflow.title = workflow.textContent;
+    field("link-object").textContent = !inventoryId && canonical ? "Create inventory object and link"
+      : linked ? "Change link" : "Link annotation to object";
+    field("link-object").disabled = !canEdit || Boolean(outline) || !linkReferences.has(record?.id) || !canonical;
+    field("unlink-object").disabled = !canEdit || Boolean(outline) || !linked || !linkReferences.has(record?.id);
     draw();
   }
 
@@ -148,27 +204,38 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     change(records.map((entry) => entry.id === selected ? {...entry, ...fields} : entry));
   }
 
-  async function request(save, additions = null) {
+  async function request(save, additions = null, action = null) {
     if (pending || index === undefined) return false;
-    const operation = Symbol();
+    const controller = new AbortController();
+    const operation = {controller};
     pending = operation;
     refresh();
     status(save ? "Saving annotations…" : "Loading saved annotations…");
+    let timer;
     try {
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error("Request timed out. Retry or reload the saved frame before navigating."));
+          controller.abort();
+        }, 8000);
+      });
+      const within = (value) => Promise.race([value, deadline]);
       const url = "/annotations/" + index;
       const options = save ? {
+        signal: controller.signal,
         method: "POST", headers: {"Content-Type": "application/json",
           "X-Workspace-Frame": recordingId + "/" + frameTimes[index]},
-        body: JSON.stringify({revision, annotations: additions ? [...records, additions] : records}),
-      } : undefined;
-      let response = await fetch(url, options);
-      let result = await response.json();
+        body: JSON.stringify({revision, annotations: additions ? [...records, additions] : records,
+          ...(action ? {link_action: action} : {})}),
+      } : {signal: controller.signal};
+      let response = await within(fetch(url, options));
+      let result = await within(response.json());
       if (save && response.status === 400 && result.error === "Load the frame before saving") {
-        const frame = await fetch("/frames/" + index + ".jpg");
+        const frame = await within(fetch("/frames/" + index + ".jpg", {signal: controller.signal}));
         if (!frame.ok) throw new Error("Frame unavailable. Keep this tab open and retry.");
-        await frame.blob();
-        response = await fetch(url, options);
-        result = await response.json();
+        await within(frame.blob());
+        response = await within(fetch(url, options));
+        result = await within(response.json());
       }
       if (pending !== operation) return false;
       if (!response.ok) throw new Error(result.error || "Request failed.");
@@ -179,8 +246,10 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
         selected = additions.id;
       }
       revision = result.revision;
-      records = result.annotations.map(({id, polygon, material, review_status, gis_object_id, link_status}) =>
-        ({id, polygon, material, review_status, gis_object_id, link_status}));
+      linkReferences = new Map(result.annotations.map(({id, gis_reference}) => [id, gis_reference]));
+      records = result.annotations.map(({id, polygon, material, review_status, gis_object_id, link_status, gis_geometry_id}) =>
+        ({id, polygon, material, review_status, gis_object_id, link_status,
+          ...(gis_geometry_id ? {gis_geometry_id} : {})}));
       saved = JSON.stringify(records);
       if (!current()) selected = records[0]?.id ?? null;
       if (!save) {
@@ -188,13 +257,19 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
         undo = [];
         redo = [];
       }
+      editing = null;
       ready = true;
+      if (action?.source && candidate?.id === action.source && canonical) {
+        canonical = {...canonical, inventory_id: linkReferences.get(action.annotation)?.inventory_id};
+      }
       status(save ? "Annotations saved." : "Saved annotations loaded.");
+      if (save) persisted();
       return true;
     } catch (error) {
       if (pending === operation) status((save ? "Save failed. " : "Load failed. ") + error.message);
       return false;
     } finally {
+      clearTimeout(timer);
       if (pending === operation) {
         pending = null;
         refresh();
@@ -212,6 +287,7 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
   }
 
   function clearFrame() {
+    pending?.controller.abort();
     pending = null;
     image = view = index = undefined;
     ready = false;
@@ -219,6 +295,9 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     saved = "[]";
     selected = null;
     candidate = null;
+    canonical = null;
+    editing = outline = drag = null;
+    linkReferences.clear();
     undo = [];
     redo = [];
     canvas.hidden = true;
@@ -229,10 +308,7 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
 
   function leave() {
     if (saving) return saving.then((ok) => ok && clearFrame());
-    if (drag) {
-      status("Finish moving the vertex before switching frames.");
-      return false;
-    }
+    if (drag) endDrag({pointerId: drag.pointer}, true);
     if (outline) {
       if (outline.length < 3) {
         status("Add at least three vertices and save, or cancel the outline before switching frames.");
@@ -279,8 +355,8 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
           outlineRedo = [];
         }
       } else {
-        const vertex = current()?.polygon.findIndex(([x, y]) =>
-          Math.hypot(x - pixel[0], y - pixel[1]) * view.scale <= 9) ?? -1;
+        const vertex = editing ? current()?.polygon.findIndex(([x, y]) =>
+          Math.hypot(x - pixel[0], y - pixel[1]) * view.scale <= 9) ?? -1 : -1;
         if (vertex >= 0) drag = {vertex, previous: snapshot()};
         else {
           const hit = [...records].reverse().find(({polygon}) => {
@@ -290,7 +366,7 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
             const ratio = window.devicePixelRatio || 1;
             return ctx.isPointInPath(position[0] * ratio, position[1] * ratio);
           });
-          selected = hit?.id ?? null;
+          if (!editing) selected = hit?.id ?? null;
         }
       }
     }
@@ -325,7 +401,11 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     } else refresh();
   }
   canvas.addEventListener("pointerup", (event) => endDrag(event, false));
+  canvas.addEventListener("pointercancel", (event) => endDrag(event, true));
   canvas.addEventListener("lostpointercapture", (event) => endDrag(event, true));
+  window.addEventListener("blur", () => {
+    if (drag) endDrag({pointerId: drag.pointer}, true);
+  });
   new ResizeObserver(() => {
     if (!image) return;
     const next = [canvas.clientWidth, canvas.clientHeight];
@@ -376,9 +456,30 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     refresh();
   });
   click("roof-cancel", () => {
+    if (editing) {
+      ({records, selected} = editing.snapshot);
+      ({undo, redo} = editing);
+      editing = null;
+    }
     outline = null;
     status(dirty() ? "Unsaved changes." : "Saved version.");
     refresh();
+  });
+  click("roof-edit", () => {
+    if (!active() || !current() || outline || editing) return;
+    editing = {snapshot: snapshot(), undo, redo};
+    undo = [];
+    redo = [];
+    setPan(false);
+    status("Drag vertices, then save or cancel the edit.");
+    refresh();
+  });
+  click("roof-change", () => {
+    field("link-workflow").scrollIntoView({block: "nearest"});
+    if (field("link-object").disabled) {
+      status("Select the replacement GIS object on the map, then confirm the change.");
+      field("link-operator").focus();
+    } else field("link-object").focus();
   });
   click("roof-delete", () => change(records.filter(({id}) => id !== selected), null));
   click("roof-undo", () => {
@@ -393,9 +494,38 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
       refresh();
     } else restore(redo, undo);
   });
-  click("roof-propose", () => update({gis_object_id: candidate.id, link_status: "proposed"}));
-  click("roof-confirm", () => update({gis_object_id: candidate.id, link_status: "confirmed"}));
-  click("roof-unlink", () => update({gis_object_id: null, link_status: "unlinked"}));
+  function setLink(link_status, object) {
+    update({gis_object_id: object?.id ?? null, link_status, gis_geometry_id: object?.geometry?.id});
+  }
+  function commitLink(unlink) {
+    const record = current();
+    const operator = field("link-operator");
+    if (!active() || outline || !record || saving || (!unlink && (!candidate || !canonical))) return;
+    if (!operator.value.trim()) {
+      status("Enter the operator name or identifier before confirming the link.");
+      operator.focus();
+      return;
+    }
+    const source = unlink ? null : candidate.id;
+    const expected_inventory = unlink ? null : canonical.inventory_id;
+    const create = Boolean(source && !expected_inventory);
+    const question = unlink ? "Unlink the selected annotation?"
+      : create && canonical.canonical_candidates?.length
+        ? "Create a separate inventory object? Review the other candidates before confirming."
+        : record.gis_object_id && (record.gis_object_id !== source || linkReferences.get(record.id)?.inventory_id)
+          ? "Change the saved annotation link?" : null;
+    if (question && !window.confirm(question)) return;
+    const action = {annotation: record.id, source, expected_inventory, create, operator: operator.value,
+      geometry: unlink ? null : candidate.geometry?.id ?? null};
+    saving = request(true, null, action).finally(() => { saving = null; });
+  }
+  click("roof-propose", () => setLink("proposed", candidate));
+  click("roof-confirm", () => setLink("confirmed", candidate));
+  click("roof-unlink", () => {
+    if (window.confirm("Remove the saved GIS link after confirming Save?")) setLink("unlinked");
+  });
+  click("roof-link-object", () => commitLink(false));
+  click("roof-unlink-object", () => commitLink(true));
   click("roof-save", saveChanges);
   click("roof-reload", () => {
     if ((!dirty() && !outline) || window.confirm("Discard unsaved changes and reload this frame?")) request(false);
@@ -422,12 +552,23 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
       fit();
       request(false);
     },
-    chooseObject(object) {
-      candidate = object;
+    chooseObject(object, geometry) {
+      if (candidate?.id !== object?.id) canonical = null;
+      if (object) labels.set(object.id, object.label);
+      candidate = geometry ? {...object, geometry} : object && {...object, geometry: null};
+      refresh();
+    },
+    addLabels(items) {
+      for (const {id, label} of items) labels.set(id, label);
+    },
+    selectionDetails(detail) {
+      canonical = detail?.id === candidate?.id ? detail : null;
       refresh();
     },
     onLink(callback) {
       linkChanged = callback;
     },
+    onPersist(callback) { persisted = callback; },
+    mapGroups(flags) { mapGroups = flags; refresh(); },
   };
 }

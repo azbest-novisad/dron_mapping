@@ -36,13 +36,14 @@ const context = vm.createContext({
   document: {getElementById: get}, window: new Element(),
   ResizeObserver: class { observe() {} }, Option: class {},
   crypto: require("node:crypto").webcrypto,
+  AbortController, setTimeout, clearTimeout,
   fetch: async (url, options) => {
     if (url === "/frames/0.jpg") {
       frameNeeded = false;
       return {ok: true, blob: async () => {}};
     }
     assert.equal(url, "/annotations/0");
-    if (options) {
+    if (options?.method === "POST") {
       assert.equal(options.headers["X-Workspace-Frame"], "recording/1000");
       if (frameNeeded) return {status: 400, json: async () => ({error: "Load the frame before saving"})};
       if (failSave) return {status: 500, json: async () => ({error: "Local annotation storage is unavailable."})};
@@ -102,6 +103,7 @@ async function test() {
   pointer("pointerup", 0, 130);
   click("photo-pan");
   canvas.fire("wheel", {clientX: 300, clientY: 60, deltaY: -1, preventDefault() {}});
+  click("roof-edit");
   pointer("pointerdown", 290, 40);
   pointer("pointermove", 296, 34);
   pointer("pointerup", 296, 34);

@@ -8,6 +8,7 @@ build/
 dist/
 data/raw/
 data/processed/
+data/private/
 outputs/
 .env
 .env.*
@@ -21,3 +22,10 @@ outputs/
 *.local.json
 telemetry_manifest.json
 sync_report.json
+
+# Private Google Earth source, generated references and local databases
+*.[kK][mM][lL]
+*.[kK][mM][zZ]
+azbest_reference*
+*.sqlite3
+*.sqlite3-*

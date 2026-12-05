@@ -35,6 +35,26 @@ main {
 .map-header, .timeline-header, .panel-heading, .controls, .map-footer { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; }
 .map-header, .timeline-header, .panel-heading { justify-content: space-between; }
 #seconds { font-variant-numeric: tabular-nums; }
+.frame-steps button { background: #ffc100; color: #211900; border-color: #ffc100; font-weight: 650; }
+.frame-steps button:hover:not(:disabled) { background: #ffdb69; color: #211900; }
+.frame-steps button:disabled { background: #5f5234; color: #fff2c8; border-color: #8a7853; opacity: 1; }
+.frame-steps button:focus-visible { outline: 2px solid #fff0b0; outline-offset: 3px; }
+#roof-legend { border-top: 1px solid var(--line); padding-top: .6rem; overflow-wrap: anywhere; }
+#roof-legend-ids { white-space: pre-wrap; user-select: all; font-family: ui-monospace, monospace; }
+#roof-legend .controls, #gis-recovery { margin-top: .45rem; }
+#recovery-batch, #recovery-record { max-width: min(55vw, 32ch); }
+#recovery-impact { overflow-wrap: anywhere; max-height: 16rem; overflow-y: auto; }
+.gis-map-badge { fill: #fff9e5; stroke: #101b29; stroke-width: 2px; paint-order: stroke; pointer-events: none; }
+.object.has-video:not(.linked, .selected) { stroke-width: 2.8; }
+.object.has-evidence:not(.linked, .selected) { stroke-dasharray: 2 2; }
+#playback-panel { margin-top: .65rem; }
+#video-player { display: block; width: 100%; max-height: var(--surface-height); }
+#layer-errors { white-space: pre-line; }
+#layer-errors:empty, #layer-viewport:empty, #earth-issues:empty { display: none; }
+#earth-import, #roof-link-workflow { margin-top: .6rem; }
+#earth-file { max-width: 100%; }
+#roof-link-workflow { border: 1px solid var(--line); padding: .55rem; border-radius: .4rem; }
+#roof-link-canonical { overflow-wrap: anywhere; }
 #operator-warning {
   background: #2a241d;
   border-left: 3px solid var(--amber);
@@ -107,3 +127,34 @@ dd { margin: 0; text-align: right; }
 #annotation-controls label { display: inline-block; margin: .25rem; }
 #annotation-controls select { max-width: 100%; font: inherit; }
 #annotation-controls .controls { margin-top: .45rem; }
+#object-status, #object-id, #object-source-id, #roof-link {
+  max-width: min(100%, 36ch);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.object.local-object { stroke-dasharray: 5 3; }
+.object.local-object:not(.linked, .selected, .inventory-related) { fill: #6bc7a745; stroke: #91e0c7; }
+.object.imported-object { fill: #bc9bea45; stroke: #cba8ff; }
+.object.imported-object path { vector-effect: non-scaling-stroke; }
+.object.imported-object path:not(.imported-point) { stroke-dasharray: 7 3 2 3; }
+.object.imported-object .imported-point { stroke-width: 10px; stroke-linecap: round; }
+.object.imported-object .imported-line { fill: none; stroke-width: 3px; }
+.object.imported-object.selected, .object.imported-object.linked, .object.inventory-related {
+  stroke: #ffdd73;
+}
+#inventory-record { max-width: 20ch; }
+#inventory-related button, #inventory-candidates button { margin: .2rem; }
+#inventory-description { white-space: pre-wrap; }
+#gis-fields { min-width: 0; }
+#gis-fields label { display: inline-block; margin: .25rem; }
+#gis-local { max-width: 18ch; }
+#gis-draft polygon, #gis-draft polyline {
+  fill: rgba(255, 221, 115, .2);
+  stroke: #ffdd73;
+  stroke-width: 2px;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+#gis-draft polyline { fill: none; }
+#gis-draft circle { fill: #ffdd73; stroke: #242424; vector-effect: non-scaling-stroke; cursor: move; }

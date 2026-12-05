@@ -89,6 +89,8 @@ class Orthophoto:
                                           [0, src.width, 0, src.width], offset="ul")
             source_bounds = min(xs), min(ys), max(xs), max(ys)
             width, height = src.width, src.height
+            self.source_size = (width, height)
+            self.source_to_pixel = ~affine
             if reference.equals(CRS.from_epsg(4326), ignore_axis_order=True):
                 extent = geographic_bounds(source_bounds)
             else:
