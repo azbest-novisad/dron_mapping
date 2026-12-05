@@ -1,0 +1,611 @@
+const assert = require("node:assert/strict");
+const {spawn} = require("node:child_process");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+
+const [chrome, profile, url, withoutObjects, kml, kmz] = process.argv.slice(2);
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function until(check) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const result = await check();
+    if (result) return result;
+    await delay(50);
+  }
+  throw new Error("Timed out: " + check);
+}
+
+async function test() {
+  const browser = spawn(chrome, ["--headless=new", "--remote-debugging-port=0",
+    "--disable-background-networking", "--disable-gpu", "--disable-software-rasterizer",
+    "--no-first-run", "--no-default-browser-check",
+    "--enable-logging=stderr", "--user-data-dir=" + profile, "about:blank"],
+  {stdio: ["ignore", "ignore", "pipe"], windowsHide: true});
+  let browserLog = "";
+  browser.stderr.on("data", (chunk) => { browserLog = (browserLog + chunk).slice(-4000); });
+  let socket;
+  const watchdog = setTimeout(() => { throw new Error("Browser test did not complete"); }, 55000);
+  try {
+    const port = await until(async () => {
+      try {
+        const value = (await fs.readFile(path.join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0];
+        return /^\d+$/.test(value) ? value : null;
+      } catch (error) {
+        if (!["ENOENT", "EBUSY"].includes(error.code)) throw error;
+      }
+    });
+    const tabs = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json();
+    socket = new WebSocket(tabs.find(({type}) => type === "page").webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      socket.addEventListener("open", resolve, {once: true});
+      socket.addEventListener("error", reject, {once: true});
+    });
+    let identifier = 0;
+    const requests = new Map();
+    socket.addEventListener("message", ({data}) => {
+      const response = JSON.parse(data);
+      requests.get(response.id)?.(response);
+      requests.delete(response.id);
+    });
+    socket.addEventListener("close", () => {
+      for (const request of requests.values()) request({error: {message: "DevTools connection closed"}});
+      requests.clear();
+    });
+    function send(method, params = {}) {
+      const id = ++identifier;
+      return new Promise((resolve, reject) => {
+        requests.set(id, ({result, error}) => error ? reject(new Error(method + ": " + error.message)) : resolve(result));
+        socket.send(JSON.stringify({id, method, params}));
+      });
+    }
+    async function evaluate(expression) {
+      const {result, exceptionDetails} = await send("Runtime.evaluate", {
+        expression, returnByValue: true, awaitPromise: true,
+      });
+      if (exceptionDetails) throw new Error(result.description);
+      return result.value;
+    }
+    const get = (id) => "document.getElementById(" + JSON.stringify(id) + ")";
+    const click = (id) => evaluate(get(id) + ".click()");
+    const mouse = (type, [x, y], options = {}) => send("Input.dispatchMouseEvent", {type, x, y, ...options});
+    async function mouseClick(position) {
+      await mouse("mousePressed", position, {button: "left", buttons: 1, clickCount: 1});
+      await mouse("mouseReleased", position, {button: "left", buttons: 0, clickCount: 1});
+    }
+    async function clickControl(id) {
+      const position = await evaluate(`(() => {
+        const target = ${get(id)};
+        target.scrollIntoView({block: 'nearest'});
+        const rect = target.getBoundingClientRect();
+        return [rect.x + rect.width / 2, rect.y + rect.height / 2];
+      })()`);
+      await mouseClick(position);
+    }
+    const status = (message) => until(() => evaluate(
+      get("annotation-status") + "?.textContent === " + JSON.stringify(message)));
+    const viewport = (width, height) => send("Emulation.setDeviceMetricsOverride", {
+      width, height, deviceScaleFactor: 1, mobile: false,
+    });
+    const readRecord = () => evaluate("fetch('/annotations/0').then(r => r.json()).then(r => r.annotations[0])");
+    function choose(id, value) {
+      return evaluate(`(() => {
+        const control = ${get(id)};
+        control.value = ${JSON.stringify(value)};
+        control.dispatchEvent(new Event("change"));
+      })()`);
+    }
+    const layout = () => evaluate(`(() => {
+      const rect = (selector) => document.querySelector(selector).getBoundingClientRect().toJSON();
+      return {photo: rect('.video-frame'), map: rect('.map-panel'), timeline: rect('.timeline'),
+        list: rect('#annotation-list'), canvas: rect('#annotation-canvas'), viewport: innerHeight,
+        technicalOpen: document.querySelector('details').open, overflow: document.documentElement.scrollWidth > innerWidth};
+    })()`);
+    await viewport(1920, 1080);
+    await send("Page.navigate", {url});
+    await status("Saved annotations loaded.");
+    await until(() => evaluate(get("basemap-status") + ".textContent.includes('OGC:CRS84')"));
+    assert.equal(await evaluate(get("photo-rotation") + ".textContent"), "270°");
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('button:not(#gis-save)'), b => b.textContent.trim())
+      .filter(label => /^(save(?: annotations)?|close polygon)$/i.test(label))`), ["Save"]);
+    for (const [width, height] of [[1920, 1080], [2560, 1440]]) {
+      await viewport(width, height);
+      const {photo, map, timeline, list, canvas, viewport: actual, technicalOpen, overflow} = await layout();
+      assert.equal(actual, height);
+      assert.equal(photo.top, map.top);
+      assert.ok(Math.abs(photo.width / (photo.width + map.width) - 0.6) < 0.02);
+      assert.ok(timeline.top >= photo.bottom && list.top >= map.bottom);
+      assert.ok(canvas.height > 0 && canvas.height <= height * 0.5);
+      assert.equal(technicalOpen, false);
+      assert.equal(overflow, false);
+    }
+    const mapView = () => evaluate(`(() => {
+      const {x, y, width, height} = document.querySelector("#map").viewBox.baseVal;
+      return [x, y, width, height];
+    })()`);
+    const buildingPosition = () => evaluate(`(() => {
+      const building = document.querySelector(".object");
+      const box = building.getBBox();
+      const point = new DOMPoint(box.x + box.width * 0.75, box.y + box.height * 0.75)
+        .matrixTransform(building.getScreenCTM());
+      return [point.x, point.y];
+    })()`);
+    await until(() => evaluate(`performance.getEntriesByType("resource")
+      .some(entry => entry.name.includes("/basemap/") && entry.decodedBodySize > 0)`));
+    assert.equal(await evaluate(`document.querySelector("#basemap").nextElementSibling.id`), "objects");
+    const alignment = await evaluate(`(() => {
+      const raster = document.querySelector("#basemap").getBBox();
+      const building = document.querySelector(".object").getBBox();
+      return [(building.x - raster.x) / raster.width, (building.y - raster.y) / raster.height,
+        building.width / raster.width, building.height / raster.height];
+    })()`);
+    assert.ok(alignment.every((value, index) => Math.abs(value - [1/12, 1/12, 5/6, 5/6][index]) < 0.001));
+    await click("show-basemap");
+    assert.equal(await evaluate(get("basemap") + ".childElementCount"), 0);
+    await click("show-basemap");
+    assert.ok(await evaluate(get("basemap") + ".childElementCount > 0"));
+    const mapAnchor = (await buildingPosition()).map(Math.round);
+    const anchorInMap = await evaluate(`(() => {
+      const point = new DOMPoint(...${JSON.stringify(mapAnchor)})
+        .matrixTransform(document.querySelector("#map").getScreenCTM().inverse());
+      return [point.x, point.y];
+    })()`);
+    for (let i = 0; i < 8; i++) {
+      await mouse("mouseWheel", mapAnchor, {deltaX: 0, deltaY: -80});
+    }
+    assert.ok((await mapView())[2] < 200);
+    const anchorAfterZoom = await evaluate(`(() => {
+      const point = new DOMPoint(...${JSON.stringify(anchorInMap)})
+        .matrixTransform(document.querySelector("#map").getScreenCTM());
+      return [point.x, point.y];
+    })()`);
+    assert.ok(Math.hypot(anchorAfterZoom[0] - mapAnchor[0], anchorAfterZoom[1] - mapAnchor[1]) < 1);
+    const afterZoom = (await buildingPosition()).map(Math.round);
+    const afterPan = [afterZoom[0] + 24, afterZoom[1] + 18];
+    await mouse("mousePressed", afterZoom, {button: "left", buttons: 1, clickCount: 1});
+    await mouse("mouseMoved", afterPan, {button: "left", buttons: 1});
+    await mouse("mouseReleased", afterPan, {button: "left", buttons: 0, clickCount: 1});
+    assert.equal(await evaluate(get("fit-building") + ".disabled"), true);
+    const pannedBuilding = await buildingPosition();
+    assert.ok(Math.hypot(pannedBuilding[0] - afterPan[0], pannedBuilding[1] - afterPan[1]) < 2);
+    await mouseClick(pannedBuilding);
+    assert.match(await evaluate(get("object-source-id") + ".textContent"), /buildings.geojson.*Feature.id building/);
+    assert.equal(await evaluate(`document.querySelector(".object").getAttribute("aria-pressed")`), "true");
+    await click("fit-building");
+    await click("fit-flight");
+    assert.ok((await mapView())[2] < 900);
+    await click("show-buildings");
+    assert.equal(await evaluate(get("objects") + ".hasAttribute('hidden')"), true);
+    await click("map-reset");
+    assert.deepEqual(await mapView(), [0, 0, 1000, 650]);
+    assert.equal(await evaluate(get("objects") + ".hasAttribute('hidden')"), false);
+    await click("photo-actual");
+    await clickControl("photo-pan");
+    await clickControl("roof-new");
+    const photoPosition = (x, y, turn, fitPhoto) => evaluate(`(() => {
+        const canvas = ${get("annotation-canvas")};
+        const rect = canvas.getBoundingClientRect();
+        const [width, height] = ${turn} % 2 ? [64, 1440] : [1440, 64];
+        const [x, y] = [[${x}, ${y}], [64 - ${y}, ${x}], [1440 - ${x}, 64 - ${y}], [${y}, 1440 - ${x}]][${turn}];
+        const scale = ${fitPhoto} ? Math.min(canvas.clientWidth / width, canvas.clientHeight / height) : 1;
+        return [rect.left + (canvas.clientWidth - width * scale) / 2 + x * scale,
+          rect.top + (canvas.clientHeight - height * scale) / 2 + y * scale];
+      })()`);
+    const plot = async (...args) => mouseClick(await photoPosition(...args));
+    for (const [x, y] of [[500, 10], [550, 10], [550, 40], [500, 10]]) await plot(x, y, 3, false);
+    assert.equal(await evaluate(get("roof-save") + ".disabled"), false,
+      "New outline must accept vertices even if the operator was using Pan");
+    await clickControl("roof-save");
+    await status("Save failed. Vertices must be distinct");
+    assert.equal(await readRecord(), undefined);
+    await click("roof-undo");
+    await clickControl("roof-save");
+    await status("Annotations saved.");
+    const before = await readRecord();
+    const revision = () => evaluate("fetch('/annotations/0').then(r => r.json()).then(r => r.revision)");
+    assert.equal(await revision(), 1);
+    assert.deepEqual(before.polygon, [[500, 10], [550, 10], [550, 40]]);
+    await evaluate(`(() => {
+      const control = ${get("panel-width")};
+      control.value = 70;
+      control.dispatchEvent(new Event('input'));
+    })()`);
+    const resized = await layout();
+    assert.ok(resized.photo.width / (resized.photo.width + resized.map.width) > 0.68);
+    await viewport(1920, 1080);
+    await until(() => evaluate(`(() => {
+      const canvas = ${get("annotation-canvas")};
+      const x = (canvas.clientWidth - 64) / 2 + 10;
+      const y = (canvas.clientHeight - 1440) / 2 + 890;
+      if (x < 0) return false;
+      const [red, green, blue] = canvas.getContext('2d').getImageData(x, y, 1, 1).data;
+      return red === 255 && green === 221 && blue === 115;
+    })()`));
+    assert.deepEqual((await readRecord()).polygon, before.polygon);
+    await click("photo-fit");
+    for (const turn of [3, 0, 1, 2]) {
+      assert.equal(await evaluate(get("photo-rotation") + ".textContent"), turn * 90 + "°");
+      await evaluate(get("roof-select") + ".value = ''; " +
+        get("roof-select") + ".dispatchEvent(new Event('change'))");
+      await plot(535, 18, turn, true);
+      assert.equal(await evaluate(get("roof-select") + ".value"), before.id);
+      await click("photo-rotate-right");
+    }
+    await evaluate("document.querySelector('.object').dispatchEvent(new MouseEvent('click'))");
+    assert.match(await evaluate(get("object-id") + ".textContent"), /^GIS ID [a-f0-9]{64}$/);
+    assert.equal(await evaluate("document.querySelector('.object').getAttribute('aria-pressed')"), "true");
+    await click("roof-confirm");
+    assert.equal(await evaluate("document.querySelector('.object').classList.contains('linked')"), true);
+    await click("roof-save");
+    await status("Annotations saved.");
+    const linked = await readRecord();
+    assert.equal(linked.link_status, "confirmed");
+    const edit = (field, value) => evaluate(`(() => {
+      const element = ${get("roof-" + field)};
+      element.value = ${JSON.stringify(value)};
+      element.dispatchEvent(new Event('change'));
+    })()`);
+    await edit("material", "other");
+    await click("next");
+    await status("Save failed. Local annotation storage is unavailable.");
+    assert.equal(await evaluate(get("seconds") + ".textContent"), "00:00:01.000");
+    assert.deepEqual(await readRecord(), linked);
+    await edit("material", "visually_suspected_fibre_cement");
+    await click("photo-rotate-reset");
+    await evaluate(`(() => {
+      const fetchFromServer = window.fetch;
+      window.fetch = async (url, options) => {
+        if (url === '/annotations/0' && options?.method === 'POST') {
+          window.fetch = fetchFromServer;
+          await new Promise(resolve => { window.releaseSave = resolve; });
+        }
+        return fetchFromServer(url, options);
+      };
+    })()`);
+    await evaluate(get("next") + ".click(); " + get("next") + ".click()");
+    await status("Saving annotations…");
+    assert.equal(await evaluate(get("seconds") + ".textContent"), "00:00:01.000");
+    assert.equal(await revision(), 2);
+    await evaluate("window.releaseSave()");
+    await status("Saved annotations loaded.");
+    assert.equal(await evaluate(get("seconds") + ".textContent"), "00:00:02.000");
+    assert.equal(await revision(), 3);
+    assert.equal(await evaluate(get("photo-rotation") + ".textContent"), "270°");
+    assert.equal((await readRecord()).material, "visually_suspected_fibre_cement");
+    await click("roof-new");
+    await click("previous");
+    assert.match(await evaluate(get("annotation-status") + ".textContent"), /Add at least three vertices/);
+    const anchor = await photoPosition(720, 32, 3, true);
+    await mouse("mouseWheel", anchor, {deltaX: 0, deltaY: -80});
+    const shifted = [anchor[0] + 24, anchor[1] + 16];
+    await mouse("mousePressed", anchor, {button: "left", buttons: 1, modifiers: 8, clickCount: 1});
+    await mouse("mouseMoved", shifted, {button: "left", buttons: 1, modifiers: 8});
+    await mouse("mouseReleased", shifted, {button: "left", buttons: 0, modifiers: 8, clickCount: 1});
+    for (const [x, y] of [[500, 10], [600, 10], [600, 50]]) {
+      const position = await photoPosition(x, y, 3, true);
+      await mouseClick(position.map((value, i) => shifted[i] + 1.2 * (value - anchor[i])));
+    }
+    assert.equal(await evaluate(get("roof-save") + ".disabled"), false);
+    await evaluate("window.confirm = () => false");
+    await click("previous");
+    assert.equal(await evaluate(get("seconds") + ".textContent"), "00:00:02.000");
+    await evaluate("window.confirm = () => true");
+    await click("previous");
+    await status("Saved annotations loaded.");
+    assert.equal(await evaluate("fetch('/annotations/1').then(r => r.json()).then(r => r.revision)"), 1);
+    assert.equal(await evaluate(get("roof-select") + ".value"), before.id);
+    await edit("review", "submitted");
+    await evaluate(`(() => {
+      const timeline = ${get("timeline")};
+      timeline.value = 1;
+      timeline.dispatchEvent(new Event('input'));
+    })()`);
+    await status("Saved annotations loaded.");
+    assert.equal(await evaluate(get("seconds") + ".textContent"), "00:00:02.000");
+    assert.equal((await readRecord()).review_status, "submitted");
+    await edit("review", "needs_changes");
+    await evaluate("document.querySelector('.marker').dispatchEvent(new MouseEvent('click'))");
+    await status("Saved annotations loaded.");
+    assert.equal(await evaluate(get("seconds") + ".textContent"), "00:00:01.000");
+    assert.equal(await evaluate("fetch('/annotations/1').then(r => r.json()).then(r => r.annotations[0].review_status)"),
+      "needs_changes");
+    const saved = await readRecord();
+    await click("roof-reload");
+    await status("Saved annotations loaded.");
+    assert.deepEqual(await readRecord(), saved);
+    assert.deepEqual(saved.polygon, before.polygon);
+    const originalPage = await evaluate("performance.timeOrigin");
+    await send("Page.reload");
+    await until(() => evaluate("performance.timeOrigin !== " + originalPage));
+    await status("Saved annotations loaded.");
+    assert.equal(await evaluate(get("photo-rotation") + ".textContent"), "270°");
+    assert.equal(await evaluate(get("roof-select") + ".value"), before.id);
+    assert.deepEqual(await readRecord(), saved);
+    const [screenX, screenY] = await photoPosition(...saved.polygon[0], 3, true);
+    assert.deepEqual(await evaluate(`(() => {
+      const canvas = ${get("annotation-canvas")};
+      const rect = canvas.getBoundingClientRect();
+      return Array.from(canvas.getContext('2d').getImageData(${screenX} - rect.left, ${screenY} - rect.top, 1, 1).data);
+    })()`), [255, 221, 115, 255]);
+    const drawStatus = (message) => until(() => evaluate(
+      get("gis-message") + ".textContent === " + JSON.stringify(message)));
+    const local = () => evaluate("fetch('/gis-objects').then(r => r.json()).then(r => r[0])");
+    const screenPosition = (x, y) => evaluate(`(() => {
+      const {x, y} = new DOMPoint(${x}, ${y}).matrixTransform(document.querySelector("#map").getScreenCTM());
+      return [x, y];
+    })()`);
+    await evaluate(get("map") + ".scrollIntoView({block: 'nearest'})");
+    await click("map-reset");
+    await click("gis-add");
+    await evaluate(get("gis-operator") + ".value = 'Test operator'");
+    await evaluate(get("gis-quality") + ".value = 'orthophoto_traced'");
+    const draftPoints = [[450, 300], [490, 300], [490, 345]];
+    await mouseClick(await screenPosition(...draftPoints[0]));
+    const draftAnchor = await screenPosition(470, 320);
+    await mouse("mouseWheel", draftAnchor, {deltaX: 0, deltaY: -80});
+    await mouse("mousePressed", draftAnchor, {button: "left", buttons: 1, clickCount: 1});
+    const shiftedMap = [draftAnchor[0] + 25, draftAnchor[1] + 30];
+    await mouse("mouseMoved", shiftedMap, {button: "left", buttons: 1});
+    await mouse("mouseReleased", shiftedMap, {button: "left", buttons: 0, clickCount: 1});
+    for (const point of draftPoints.slice(1)) await mouseClick(await screenPosition(...point));
+    const vertexStart = await screenPosition(...draftPoints[0]);
+    const vertexEnd = await screenPosition(440, 305);
+    await mouse("mousePressed", vertexStart, {button: "left", buttons: 1, clickCount: 1});
+    await mouse("mouseMoved", vertexEnd, {button: "left", buttons: 1});
+    await mouse("mouseReleased", vertexEnd, {button: "left", buttons: 0, clickCount: 1});
+    const vertices = () => evaluate(`Array.from(document.querySelectorAll("#gis-draft circle"),
+       c => [Number(c.getAttribute("cx")), Number(c.getAttribute("cy"))])`);
+    const checkVertices = async (first) => {
+      const values = await vertices();
+      assert.equal(values.length, 3);
+      [first, ...draftPoints.slice(1)].forEach(([x, y], i) =>
+        assert.ok(Math.hypot(values[i][0] - x, values[i][1] - y) < 2, JSON.stringify(values)));
+    };
+    await checkVertices([440, 305]);
+    await click("gis-undo");
+    await checkVertices(draftPoints[0]);
+    await click("gis-redo");
+    await checkVertices([440, 305]);
+    await click("gis-save");
+    await drawStatus("Local GIS object saved.");
+    const firstLocal = await local();
+    assert.match(firstLocal.id, /^local:[a-f0-9-]{36}$/);
+    assert.match(await evaluate(get("object-id") + ".title"), /^GIS ID local:/);
+    assert.equal(await evaluate(get("object-id") + ".scrollWidth > " + get("object-id") + ".clientWidth"), true);
+    await click("gis-edit");
+    await evaluate(get("gis-type") + ".value = 'garage'");
+    await click("gis-cancel");
+    assert.deepEqual(await local(), firstLocal);
+    await click("gis-edit");
+    await evaluate(get("gis-type") + ".value = 'garage'");
+    await click("gis-save");
+    await drawStatus("Local GIS object saved.");
+    const edited = await local();
+    assert.equal(edited.id, firstLocal.id);
+    assert.equal(edited.revision, 2);
+    assert.equal(edited.object_type, "garage");
+    await click("roof-confirm");
+    await click("roof-save");
+    await status("Annotations saved.");
+    assert.equal((await readRecord()).gis_object_id, edited.id);
+    const gisPage = await evaluate("performance.timeOrigin");
+    await send("Page.reload");
+    await until(() => evaluate("performance.timeOrigin !== " + gisPage));
+    await status("Saved annotations loaded.");
+    assert.ok(await evaluate(get("gis-local") + ".options.length === 2"));
+    assert.deepEqual(await local(), edited);
+    assert.equal(await evaluate("document.querySelectorAll('.imported-point').length"), 1);
+    await click("inventory-imported");
+    assert.equal(await evaluate("document.querySelectorAll('.imported-point').length"), 0);
+    await click("inventory-imported");
+    await click("inventory-osm");
+    assert.equal(await evaluate("document.querySelectorAll('#objects > path:not(.local-object)').length"), 0);
+    await click("inventory-osm");
+    await click("inventory-manual");
+    assert.equal(await evaluate("document.querySelectorAll('.local-object').length"), 0);
+    await click("inventory-manual");
+    const earthId = await evaluate(get("inventory-record") + ".options[1].value");
+    await evaluate(`(() => {
+      const record = ${get("inventory-record")};
+      record.value = ${JSON.stringify(earthId)};
+      record.dispatchEvent(new Event("change"));
+    })()`);
+    await until(() => evaluate(get("inventory-candidates") + ".textContent.includes('Duplicate candidates')"));
+    assert.match(await evaluate(get("inventory-provenance") + ".textContent"), /IMPORTED.*Point.*unreviewed/);
+    await evaluate(get("inventory-details") + ".open = true");
+    await evaluate(`Array.from(document.querySelectorAll('#inventory-candidates button'))
+      .find(button => button.textContent.startsWith('OSM')).click()`);
+    await until(() => evaluate("!" + get("inventory-save") + ".disabled"));
+    await evaluate(get("inventory-operator") + ".value = 'Browser reviewer'");
+    await click("inventory-save");
+    await until(() => evaluate(get("inventory-related") + ".textContent.includes('Linked source geometries')"));
+    await evaluate("document.querySelector('#inventory-related button').click()");
+    await click("roof-confirm");
+    await click("roof-save");
+    await status("Annotations saved.");
+    assert.equal((await readRecord()).gis_object_id, earthId);
+    await until(() => evaluate("document.querySelector('.has-video.has-evidence')"));
+    assert.match(await evaluate(get("roof-legend-summary") + ".textContent"), /#01.*Annotation.*GIS pin.*Inventory inventory:/);
+    assert.equal(await evaluate("document.querySelectorAll('.imported-point').length"), 0);
+    await click("inventory-osm");
+    assert.equal(await evaluate("document.querySelectorAll('.imported-point').length"), 1);
+    await click("inventory-video");
+    assert.equal(await evaluate("document.querySelectorAll('.has-video').length"), 0);
+    await click("inventory-video");
+    await click("inventory-verified");
+    assert.equal(await evaluate("document.querySelectorAll('.has-evidence').length"), 0);
+    await click("inventory-verified");
+    await click("inventory-osm");
+    assert.match((await readRecord()).gis_geometry_id, /^[0-9a-f]{64}$/);
+    assert.match((await readRecord()).gis_reference.inventory_id, /^inventory:/);
+    await evaluate("window.confirm = () => true");
+    await choose("gis-local", edited.id);
+    await until(() => evaluate(get("roof-link-object") + ".textContent.includes('Create inventory object')"));
+    await evaluate(get("roof-link-operator") + ".value = 'Browser reviewer'");
+    await click("roof-link-object");
+    await until(async () => (await readRecord()).gis_object_id === edited.id);
+    await status("Annotations saved.");
+    assert.match((await readRecord()).gis_reference.inventory_id, /^inventory:/);
+    await click("roof-unlink-object");
+    await until(async () => (await readRecord()).gis_object_id === null);
+    await status("Annotations saved.");
+    await choose("inventory-record", earthId);
+    await until(() => evaluate(get("roof-link-canonical") + ".textContent.includes('Selected inventory ID')"));
+    await click("roof-link-object");
+    await until(async () => (await readRecord()).gis_object_id === earthId);
+    await status("Annotations saved.");
+    assert.equal((await readRecord()).material, "visually_suspected_fibre_cement");
+
+    const player = get("video-player");
+    await evaluate(get("playback-panel") + ".open = true");
+    await until(() => evaluate(player + ".readyState >= 1 && " + player + ".seekable.length > 0"));
+    assert.match(await evaluate(get("playback-status") + ".textContent"), /Compatible preview/);
+    const seek = (time) => evaluate(`new Promise(resolve => {
+      const video = ${player};
+      video.addEventListener("seeked", () => resolve(video.currentTime), {once: true});
+      video.currentTime = ${time};
+    })`);
+    await until(() => evaluate(player + ".currentTime >= 0.95 && !" + player + ".seeking"));
+    await edit("material", "other");
+    await seek(2);
+    await status("Save failed. Local annotation storage is unavailable.");
+    assert.equal(await evaluate(get("seconds") + ".textContent"), "00:00:01.000");
+    await until(() => evaluate(player + ".currentTime < 1.05 && !" + player + ".seeking"));
+    await edit("material", "visually_suspected_fibre_cement");
+    assert.ok(Math.abs(await seek(2) - 2) < 0.05);
+    await until(() => evaluate(get("seconds") + ".textContent === '00:00:02.000'"));
+    await status("Saved annotations loaded.");
+    await click("previous");
+    await until(() => evaluate(player + ".currentTime < 1.05 && !" + player + ".seeking"));
+    await status("Saved annotations loaded.");
+    assert.equal((await readRecord()).gis_object_id, earthId);
+    await click("roof-edit");
+    await evaluate(get("annotation-canvas") + ".scrollIntoView({block: 'center'})");
+    const moveRoof = async (x, y) => {
+      const from = await photoPosition(500, 10, 3, true);
+      const to = await photoPosition(x, y, 3, true);
+      await mouse("mousePressed", from, {button: "left", buttons: 1, clickCount: 1});
+      await mouse("mouseMoved", to, {button: "left", buttons: 1});
+      await mouse("mouseReleased", to, {button: "left", buttons: 0, clickCount: 1});
+    };
+    await moveRoof(520, 14);
+    await click("roof-cancel");
+    assert.equal(await evaluate(get("roof-save") + ".disabled"), true);
+    await click("roof-edit");
+    await moveRoof(510, 12);
+    await click("roof-undo");
+    assert.equal(await evaluate(get("roof-save") + ".disabled"), true);
+    await click("roof-redo");
+    assert.equal(await evaluate(get("roof-save") + ".disabled"), false);
+    await click("roof-save");
+    await status("Annotations saved.");
+    assert.ok(Math.abs((await readRecord()).polygon[0][0] - 510) < 3);
+    await seek(2);
+    await until(() => evaluate(get("seconds") + ".textContent === '00:00:02.000'"));
+    await status("Saved annotations loaded.");
+    await seek(1);
+    await until(() => evaluate(get("seconds") + ".textContent === '00:00:01.000'"));
+    await status("Saved annotations loaded.");
+    await edit("review", "approved");
+    await evaluate(`(() => {
+      const original = window.fetch;
+      window.fetch = (url, options) => {
+        if (url === "/annotations/0" && options?.method === "POST") {
+          window.fetch = original;
+          return new Promise(() => {});
+        }
+        return original(url, options);
+      };
+    })()`);
+    await seek(2);
+    await evaluate(`new Promise((resolve, reject) => {
+      const status = ${get("annotation-status")};
+      const check = () => {
+        if (!status.textContent.includes("timed out")) return;
+        observer.disconnect();
+        clearTimeout(timer);
+        resolve();
+      };
+      const observer = new MutationObserver(check);
+      const timer = setTimeout(() => reject(new Error("Hung autosave did not release navigation")), 10500);
+      observer.observe(status, {childList: true});
+      check();
+    })`);
+    assert.equal(await evaluate(get("seconds") + ".textContent"), "00:00:01.000");
+    await click("roof-save");
+    await status("Annotations saved.");
+    await seek(2);
+    await until(() => evaluate(get("seconds") + ".textContent === '00:00:02.000'"));
+    await status("Saved annotations loaded.");
+    await evaluate(get("playback-panel") + ".open = false");
+    await viewport(390, 844);
+    const mobile = await layout();
+    assert.ok(mobile.map.top >= mobile.photo.bottom && mobile.timeline.top >= mobile.map.bottom);
+    assert.equal(mobile.overflow, false);
+    await send("Page.navigate", {url: withoutObjects});
+    await until(() => evaluate(get("object-status") + "?.textContent.includes('Select a building')"));
+    await status("Saved annotations loaded.");
+    assert.match(await evaluate(get("basemap-status") + ".textContent"), /Orthophoto unavailable.*--basemap/);
+    assert.equal(await evaluate(get("show-basemap") + ".disabled"), true);
+    assert.equal(await evaluate(get("roof-confirm") + ".disabled"), true);
+    assert.equal(await evaluate(get("roof-new") + ".disabled"), false);
+    await click("gis-add");
+    assert.equal(await evaluate(get("gis-quality") + ".disabled"), true);
+    await evaluate(get("gis-operator") + ".value = 'Test operator'");
+    await click("gis-pending");
+    await drawStatus("Local GIS object saved.");
+    const pending = await local();
+    assert.deepEqual(pending.polygons, []);
+    assert.equal(pending.geometry_source, "location_pending");
+    assert.match(await evaluate(get("layer-counts") + ".textContent"), /OSM 0.*MANUAL 1.*GOOGLE_EARTH 0/);
+    await evaluate(get("earth-import") + ".open = true");
+    const {root} = await send("DOM.getDocument");
+    const {nodeId} = await send("DOM.querySelector", {nodeId: root.nodeId, selector: "#earth-file"});
+    await evaluate(get("earth-operator") + ".value = 'Import reviewer'");
+    const importFile = async (file, previewPattern, outcome) => {
+      await send("DOM.setFileInputFiles", {nodeId, files: [file]});
+      await click("earth-preview");
+      await until(() => evaluate(get("earth-status") + ".textContent.match(" + previewPattern + ") !== null"));
+      assert.equal(await evaluate(get("earth-confirm") + ".disabled"), false);
+      await click("earth-confirm");
+      await until(() => evaluate(get("earth-status") + ".textContent.includes(" + JSON.stringify(outcome) + ")"));
+    };
+    await importFile(kml, "/1 points.*0 lines.*1 polygons.*0 invalid.*possible duplicates/", "2 added");
+    assert.ok(await evaluate("document.querySelector('.imported-point')"));
+    assert.ok(await evaluate(`Boolean(document.querySelector('.imported-object path[d$="Z"]'))`));
+    await importFile(kmz, "/0 points.*1 lines.*0 polygons/", "1 added");
+    assert.ok(await evaluate("document.querySelector('.imported-line')"));
+    await click("earth-preview");
+    await until(() => evaluate(get("earth-status") + ".textContent.includes('1 lines')"));
+    await click("earth-confirm");
+    await until(() => evaluate(get("earth-status") + ".textContent.includes('1 unchanged')"));
+    assert.match(await evaluate(get("layer-counts") + ".textContent"), /GOOGLE_EARTH 3/);
+    await click("fit-gis");
+    assert.equal(await evaluate("document.querySelectorAll('.imported-object').length"), 3);
+    await evaluate(get("gis-recovery") + ".open = true");
+    await until(() => evaluate(get("recovery-batch") + ".options.length === 3"));
+    const pickedBatch = await evaluate(`Array.from(${get("recovery-batch")}.options)
+      .find(option => option.textContent.includes("picked.kml")).value`);
+    await choose("recovery-batch", pickedBatch);
+    await click("recovery-batch-review");
+    await until(() => evaluate(get("recovery-status") + ".textContent.includes('Archive · 2')"));
+    await evaluate(get("recovery-operator") + ".value = 'Recovery tester'; " +
+      get("recovery-operator") + ".dispatchEvent(new Event('input'))");
+    await click("recovery-confirm");
+    await until(() => evaluate(get("recovery-status") + ".textContent.includes('archived')"));
+    assert.match(await evaluate(get("layer-counts") + ".textContent"), /GOOGLE_EARTH 1/);
+    await until(() => evaluate(get("recovery-batch-review") + ".textContent.includes('restore')"));
+    await click("recovery-batch-review");
+    await until(() => evaluate(get("recovery-status") + ".textContent.includes('Restore · 2')"));
+    await click("recovery-confirm");
+    await until(() => evaluate(get("recovery-status") + ".textContent.includes('restored')"));
+    assert.match(await evaluate(get("layer-counts") + ".textContent"), /GOOGLE_EARTH 3/);
+  } catch (error) {
+    if (browserLog) console.error(browserLog);
+    throw error;
+  } finally {
+    clearTimeout(watchdog);
+    socket?.close();
+    browser.kill();
+  }
+}
+
+test().catch((error) => { console.error(error); process.exitCode = 1; });

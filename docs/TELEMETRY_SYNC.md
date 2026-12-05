@@ -50,6 +50,9 @@ altitude. SRT coordinates rounded to four decimal places are coarse comparison
 measurements. Clock reversals, missing SRT coverage, ambiguous candidates and
 poor agreement are reported as warnings.
 
+New reports include the CSV line pairs, elapsed times, wall-clock delta and
+relation to the selected recording interval for each timestamp reversal.
+
 The telemetry manifest records the CSV samples bracketing each seek time.
 `--max-gap` limits the full bracket width (default 0.5 s). Missing brackets
 produce a null flight sample. Individual missing values remain null. Angular
@@ -60,3 +63,50 @@ gimbal angles in their source convention, including roll near −90°.
 To validate camera orientation, use frames with independently measured control
 points and camera calibration. Verify the axes, signs, reference frames and
 mount rotation by comparing projected control points across several frames.
+
+## Local camera GIS preview
+
+For editing roof outlines and saving GIS links, see the
+[Drone Annotation Workspace v3 operator guide](DRONE_ANNOTATION_WORKSPACE.md).
+
+```powershell
+python -m drone_mapping.camera_gis_preview `
+  --manifest 'outputs/private/flight/telemetry_manifest.json' `
+  --video 'data/raw/DJI_0001.MP4' `
+  --objects 'data/raw/buildings.geojson'
+```
+
+Open the URL printed by the server (default `http://127.0.0.1:8766/`). Stop
+with Ctrl+C. The preview loads an adjacent `sync_report.json` automatically.
+Use `--report` to specify another report. Omit `--video` or `--objects` for a
+telemetry-only preview. All file arguments accept quoted Windows paths.
+
+Click a time point or use the slider, **Previous**, or **Next** to update
+the synchronized telemetry and frame. FFmpeg on PATH decodes a JPEG at the
+requested seek time from the original MP4. Actual frame timing is limited by
+the video's frame timestamps and the accuracy of the DJI synchronization.
+Missing GPS leaves a break in the path while the video time remains selectable.
+Keep private layers, videos and sync output under ignored paths such as
+`data/raw/` and `outputs/private/`.
+
+Repeat `--objects` for multiple GeoJSON FeatureCollections. The preview
+draws Polygon and MultiPolygon features with holes. Select a building by
+clicking it or focusing it and pressing Enter or Space. Coordinates default
+to WGS 84 longitude/latitude. A legacy named GeoJSON CRS is reprojected
+automatically. Use `--objects-crs EPSG:32634` to override the source CRS for
+all layers. Pan by dragging, zoom around the cursor with the mouse wheel,
+and use **Fit all** to include the flight, buildings and any loaded imagery.
+The north-up local equirectangular map approximation is suited to short
+flights. See the [workspace guide](DRONE_ANNOTATION_WORKSPACE.md) for local
+orthophoto formats and launch commands.
+
+The aircraft yaw arrow assumes clockwise yaw from north. DJI gimbal angles
+retain the source convention and can be interpolated by synchronization.
+The separate experimental heading assumes gimbal yaw is absolute and
+clockwise from true north. Verify the reference frame, axes and signs, mount
+alignment, and camera calibration against independently surveyed control
+points before using the orientation for geographic projection.
+
+The server listens on `127.0.0.1` and serves a fixed set of UI routes and
+numbered JPEG frames. The source files stay on disk and no JPEG files are
+written. Older synchronization reports may lack row-level reversal details.

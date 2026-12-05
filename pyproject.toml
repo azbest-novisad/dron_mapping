@@ -11,12 +11,16 @@ dependencies = ["shapely>=2.0,<3", "pyproj>=3.6,<4"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
+orthophoto = ["rasterio>=1.4,<2", "Pillow>=10,<13"]
 
 [project.scripts]
 drone-survey = "drone_mapping.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+drone_mapping = ["gis_preview/*.html", "gis_preview/*.css", "gis_preview/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
