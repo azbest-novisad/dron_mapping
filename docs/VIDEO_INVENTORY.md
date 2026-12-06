@@ -17,7 +17,7 @@ git fetch origin
 git switch -c feature/drone-video-inventory --track origin/feature/drone-video-inventory
 ./.venv/Scripts/python.exe -m pytest -v
 ./.venv/Scripts/python.exe -m drone_mapping.video_inventory \
-  --folder 'H:\AZBEST\video\DRON' \
+  --folder 'path/to/private-inputs' \
   --output outputs/video_inventory.json
 ```
 

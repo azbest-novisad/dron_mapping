@@ -6,7 +6,7 @@ The error "No such file or directory: outputs/cvrcak_frames/initial_annotations.
 
 Put a **copy** of the exported JSON in:
 
-\`D:\PycharmProjects\mapiranje_dron\outputs\cvrcak_frames\initial_annotations.json\`
+\`path/to/input.json`
 
 In Git Bash, inspect before starting:
 

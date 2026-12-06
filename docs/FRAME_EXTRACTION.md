@@ -13,20 +13,20 @@ ffprobe -version
 
 ## Run
 
-From `D:/PycharmProjects/mapiranje_dron` on the `feature/video-frame-extraction` branch:
+From `path/to/mapiranje_dron` on the `feature/video-frame-extraction` branch:
 
 ```bash
 ./.venv/Scripts/python.exe -m pytest -v
 
 ./.venv/Scripts/python.exe -m drone_mapping.frame_extract \
-  'H:\AZBEST\video\DRON\dji_fly_20260508_145004_226_1779100037300_video.mp4' \
+  'path/to/recording.mp4' \
   --output outputs/cvrcak_frames \
   --every-seconds 10 \
   --max-frames 60 \
   --dry-run
 
 ./.venv/Scripts/python.exe -m drone_mapping.frame_extract \
-  'H:\AZBEST\video\DRON\dji_fly_20260508_145004_226_1779100037300_video.mp4' \
+  'path/to/recording.mp4' \
   --output outputs/cvrcak_frames \
   --every-seconds 10 \
   --max-frames 60

@@ -6,6 +6,6 @@ Python tools for planning and documenting supervised drone surveys of potentiall
 
 **Safety:** This repository does not control drones, authorize flights, bypass geofencing, or export executable missions. Flight permissions, aerial-imaging permissions, operator supervision, and privacy compliance must be handled separately.
 
-Local working directory: `D:\PycharmProjects\mapiranje_dron`
+Local working directory: `path/to/mapiranje_dron`
 
 Development starts with an offline DJI-independent planning module. See the development branch for the initial implementation.

@@ -4,7 +4,7 @@ The initial module is **offline only**. It does not generate a DJI-ready mission
 
 ## Windows / PyCharm
 
-Clone this repository to `D:\PycharmProjects\mapiranje_dron` and configure a Python 3.11+ virtual environment.
+Clone this repository to `path/to/mapiranje_dron` and configure a Python 3.11+ virtual environment.
 
 ```powershell
 py -3.11 -m venv .venv

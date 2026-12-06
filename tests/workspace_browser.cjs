@@ -233,7 +233,7 @@ async function test() {
     const layout = () => evaluate(`(() => {
       const rect = (selector) => document.querySelector(selector).getBoundingClientRect().toJSON();
       return {photo: rect('.video-frame'), map: rect('.map-panel'), timeline: rect('.timeline'),
-        steps: rect('#frame-steps'), legend: rect('#roof-legend'),
+        steps: rect('#frame-steps'), legend: rect('#roof-legend'), outline: rect('[aria-label="Outline editing"]'),
         list: rect('#annotation-list'), canvas: rect('#annotation-canvas'), viewport: innerHeight,
         technicalOpen: document.querySelector('details').open, overflow: document.documentElement.scrollWidth > innerWidth};
     })()`);
@@ -241,26 +241,85 @@ async function test() {
     await viewport(1920, 1080);
     await send("Page.navigate", {url});
     await status("Saved annotations loaded.");
+    await until(() => evaluate(get("frame-audit-status") + ".textContent === 'No saved annotations at this point.'"));
+    assert.equal(await evaluate(get("frame-audit-point") + ".textContent.trim()"), "· Point 1 of 2");
     await until(() => evaluate(get("basemap-status") + ".textContent.includes('OGC:CRS84')"));
     assert.equal(await evaluate(get("photo-rotation") + ".textContent"), "270°");
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('button:not(#gis-save)'), b => b.textContent.trim())
       .filter(label => /^(save(?: annotations)?|close polygon)$/i.test(label))`), ["Save"]);
     for (const [width, height] of [[1920, 1080], [2560, 1440]]) {
       await viewport(width, height);
-      const {photo, map, timeline, steps, legend, list, canvas, viewport: actual, technicalOpen, overflow} = await layout();
+      const {photo, map, timeline, steps, legend, outline, list, canvas,
+        viewport: actual, technicalOpen, overflow} = await layout();
       assert.equal(actual, height);
       assert.equal(photo.top, map.top);
       assert.ok(Math.abs(photo.width / (photo.width + map.width) - 0.6) < 0.02);
       assert.ok(timeline.top >= photo.top && timeline.bottom <= canvas.top && list.top >= map.bottom);
       assert.ok(steps.right <= timeline.left && steps.top < timeline.bottom && steps.bottom > timeline.top);
-      assert.ok(Math.abs(legend.top - canvas.bottom) < 12);
+      assert.ok(outline.top >= canvas.bottom && outline.top - canvas.bottom < 12);
+      assert.ok(outline.bottom <= legend.top && legend.right <= map.left);
       assert.ok(canvas.height > 0 && canvas.height <= height * 0.5);
+      assert.equal(await evaluate(`(() => {
+        const buttons = [...document.querySelectorAll('.photo-toolbar button')].map(button => button.getBoundingClientRect());
+        const canvas = ${get("annotation-canvas")}.getBoundingClientRect();
+        return buttons.length === 7 && buttons[0].top === canvas.top &&
+          buttons.every((box, index) => box.right < canvas.left && box.width === buttons[0].width &&
+            (!index || box.top >= buttons[index - 1].bottom));
+      })()`), true);
       assert.equal(technicalOpen, false);
       assert.equal(overflow, false);
     }
+    await viewport(1366, 768);
+    const gisActionsVisible = () => evaluate(`(() => {
+      const ids = ['roof-propose', 'roof-confirm', 'roof-unlink', 'roof-reload'];
+      return ids.every(id => {
+        const button = document.getElementById(id);
+        const box = button.getBoundingClientRect();
+        return box.top >= 0 && box.bottom <= innerHeight &&
+          document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === button;
+      });
+    })()`);
+    await evaluate(`window.scrollTo(0, window.scrollY + ${get("roof-legend")}.getBoundingClientRect().top + 30)`);
+    const desktopScroll = await layout();
+    assert.ok(desktopScroll.outline.top >= -1 && desktopScroll.outline.top <= 1);
+    assert.ok(desktopScroll.canvas.bottom < desktopScroll.outline.top);
+    assert.ok(desktopScroll.outline.bottom <= desktopScroll.legend.top && desktopScroll.legend.right <= desktopScroll.map.left);
+    assert.equal(await gisActionsVisible(), true);
+    await evaluate("window.scrollTo(0, 0)");
+    await viewport(1920, 1080);
     assert.equal(await evaluate(`document.querySelectorAll('.timeline.panel').length === 1 &&
       ${get("frame-steps")}.nextElementSibling.matches('.timeline.panel') &&
-      document.querySelector('.timeline.panel').nextElementSibling.querySelector('#annotation-canvas') !== null`), true);
+      document.querySelector('.timeline.panel').nextElementSibling.querySelector('#annotation-canvas') !== null &&
+      document.querySelectorAll('#roof-legend').length === 1 &&
+      document.querySelector('#annotation-editor > .annotation-view + .annotation-actions > [aria-label="Outline editing"]')
+        .nextElementSibling === ${get("roof-legend")}`), true);
+    assert.deepEqual(await evaluate(`[
+      ${get("frame-title")}, ${get("map-title")}, document.querySelector('#roof-link-workflow h3'),
+      ${get("mapped-roofs-title")}, document.querySelector('#annotation-audit > summary'),
+    ].map(node => node.textContent.trim())`), [
+      "Step 1: Video frame and annotation", "Step 2: GIS identification and link confirmation",
+      "Step 3: Canonical inventory building", "Step 4: Roof section assignment", "Step 5: Recording audit",
+    ]);
+    assert.equal(await evaluate(`${get("gis-add")}.closest('.stage-gis') !== null
+      && ${get("mapped-building")}.closest('.stage-inventory') !== null`), true);
+    assert.equal(await evaluate(`['gis-add', 'roof-confirm', 'roof-link-operator', 'mapped-building',
+      'mapped-object', 'mapped-section', 'mapped-create', 'mapped-link', 'open-annotation-audit'].every(id => {
+      const tooltip = document.getElementById(document.getElementById(id).getAttribute('aria-describedby'));
+      return tooltip?.matches('[role="tooltip"][lang="sr-Latn"]') && tooltip.textContent.trim();
+    })`), true);
+    const confirmHelp = await evaluate(`(() => {
+      const target = ${get("roof-confirm")}.parentElement;
+      target.focus();
+      const shownOnFocus = getComputedStyle(document.getElementById('help-confirm')).visibility === 'visible';
+      const box = target.getBoundingClientRect();
+      target.blur();
+      return {shownOnFocus, point: [box.x + box.width / 2, box.y + box.height / 2]};
+    })()`);
+    assert.equal(confirmHelp.shownOnFocus, true);
+    await mouse("mouseMoved", confirmHelp.point);
+    assert.equal(await evaluate("getComputedStyle(document.getElementById('help-confirm')).visibility"), "visible");
+    await mouse("mouseMoved", [0, 0]);
+    await evaluate("window.scrollTo(0, 0)");
     const mapView = () => evaluate(`(() => {
       const {x, y, width, height} = document.querySelector("#map").viewBox.baseVal;
       return [x, y, width, height];
@@ -324,6 +383,8 @@ async function test() {
     await click("photo-actual");
     await clickControl("photo-pan");
     await clickControl("roof-new");
+    assert.equal(await evaluate(get("frame-audit-unsaved") + ".hidden"), false);
+    assert.equal(await evaluate(get("frame-audit-table") + ".hidden"), true);
     assert.equal(await evaluate(get("roof-material") + ".value"), "visually_suspected_fibre_cement");
     assert.equal(await evaluate(get("roof-material") + ".disabled"), false);
     const photoPosition = (x, y, turn, fitPhoto) => evaluate(`(() => {
@@ -390,9 +451,12 @@ async function test() {
     await choose("roof-select", before.id);
     await evaluate("document.querySelector('.object').dispatchEvent(new MouseEvent('click'))");
     await click("roof-propose");
+    assert.match(await evaluate(get("roof-state-suggestion") + ".textContent"), /suggested.*pending save/);
+    assert.equal(await evaluate(get("roof-state-confirmed") + ".textContent"), "GIS link unconfirmed");
     assert.match(await evaluate(get("roof-link") + ".textContent"), /^Suggested candidate \(not confirmed\)/);
     assert.match(await evaluate(get("roof-link") + ".textContent"), /pending save/);
     await click("roof-confirm");
+    assert.equal(await evaluate(get("roof-state-confirmed") + ".textContent"), "GIS confirmation pending save");
     assert.equal(await evaluate("document.querySelector('.object').classList.contains('linked')"), false);
     await click("roof-save");
     await status("Annotations saved.");
@@ -601,7 +665,11 @@ async function test() {
     await until(() => evaluate("document.querySelector('.has-video.has-evidence')"));
     assert.match(await evaluate("Array.from(document.querySelectorAll('.gis-map-badge'), e => e.textContent).join(' ')"),
       /\b1 E\b/);
-    assert.match(await evaluate(get("roof-legend-summary") + ".textContent"), /#01.*Annotation.*Linked GIS object.*pin.*Inventory inventory:/);
+    assert.match(await evaluate(get("roof-legend-summary") + ".textContent"), /#01.*Annotation/);
+    assert.equal(await evaluate(get("roof-state-saved") + ".textContent"), "Video annotation saved");
+    assert.equal(await evaluate(get("roof-state-confirmed") + ".textContent"), "GIS link confirmed");
+    assert.equal(await evaluate(get("roof-state-inventory") + ".textContent"), "Inventory assigned");
+    assert.equal(await evaluate(get("roof-state-section") + ".textContent"), "Roof section unassigned");
     assert.equal(await evaluate("document.querySelectorAll('.imported-point').length"), 0);
     await click("inventory-osm");
     assert.equal(await evaluate("document.querySelectorAll('.imported-point').length"), 1);
@@ -617,7 +685,9 @@ async function test() {
     await evaluate("window.confirm = () => true");
     await choose("gis-local", edited.id);
     await until(() => evaluate(get("roof-link-object") + ".textContent.includes('Create inventory object')"));
-    await evaluate(get("roof-link-operator") + ".value = 'Browser reviewer'");
+    await evaluate(get("session-operator") + ".value = 'Browser reviewer'; " +
+      get("session-operator") + ".dispatchEvent(new Event('input', {bubbles: true}))");
+    assert.equal(await evaluate(get("roof-link-operator") + ".value"), "Browser reviewer");
     await click("roof-link-object");
     await until(async () => (await readRecord()).gis_object_id === edited.id);
     await status("Annotations saved.");
@@ -638,15 +708,16 @@ async function test() {
     await until(() => evaluate(`Array.from(${get("mapped-object")}.options).some(item => item.value === ${JSON.stringify(mappedId)})`));
     await choose("mapped-object", mappedId);
     assert.ok(await evaluate("document.querySelector('#map .selected')"));
-    await evaluate(get("mapped-operator") + ".value = 'Browser reviewer'");
+    assert.equal(await evaluate(get("mapped-operator") + ".value"), "Browser reviewer");
     await evaluate(get("mapped-label") + ".value = 'Synthetic roof'; " +
       get("mapped-label") + ".dispatchEvent(new Event('input'))");
     await click("mapped-create");
     await until(() => evaluate(get("mapped-status") + ".textContent === 'Roof link saved.'"));
     await until(() => evaluate(get("mapped-frames") + ".textContent.includes('Primary frame')"));
-    assert.match(await evaluate(get("roof-legend-summary") + ".textContent"), /#01.*Annotation.*Inventory.*Roof section/);
+    assert.equal(await evaluate(get("roof-state-section") + ".textContent"), "Roof section assigned");
+    await until(() => evaluate("!" + get("mapped-unlink") + ".disabled"));
     await click("mapped-unlink");
-    await until(() => evaluate(get("roof-legend-summary") + ".textContent.includes('Roof section unassigned')"));
+    await until(() => evaluate(get("roof-state-section") + ".textContent === 'Roof section unassigned'"));
     const mappedShape = await evaluate("document.querySelector('#map .selected').getAttribute('aria-label')");
     await choose("mapped-object", "");
     await evaluate(`Array.from(document.querySelectorAll('#map .object')).find(shape =>
@@ -656,9 +727,10 @@ async function test() {
     await until(() => evaluate(get("mapped-section") + ".options.length === 2"));
     const mappedSection = await evaluate(get("mapped-section") + ".options[1].value");
     await choose("mapped-section", mappedSection);
+    await until(() => evaluate("!" + get("mapped-link") + ".disabled"));
     await click("mapped-link");
-    await until(() => evaluate(get("roof-legend-summary") + ".textContent.includes(" + JSON.stringify(mappedSection.slice(0, 8)) + ")"));
-    assert.match(await evaluate(get("roof-guide-progress") + ".textContent"), /Roof linked/);
+    await until(() => evaluate(get("roof-legend-ids") + ".textContent.includes(" + JSON.stringify(mappedSection) + ")"));
+    assert.match(await evaluate(get("roof-guide-progress") + ".textContent"), /Current step 5/);
     await evaluate(get("roof-guide") + ".open = false");
 
     const player = get("video-player");
@@ -756,19 +828,50 @@ async function test() {
     await status("Saved annotations loaded.");
     await evaluate(get("playback-panel") + ".open = false");
     await viewport(390, 844);
+    await evaluate(get("roof-legend") + ".scrollIntoView({block: 'center'})");
     const mobile = await layout();
     assert.ok(mobile.map.top >= mobile.photo.bottom && mobile.timeline.bottom <= mobile.canvas.top);
-    assert.ok(mobile.steps.bottom <= mobile.timeline.top && mobile.legend.top >= mobile.canvas.bottom);
+    assert.ok(mobile.steps.bottom <= mobile.timeline.top && mobile.outline.top >= mobile.canvas.bottom);
+    assert.ok(mobile.outline.bottom <= mobile.legend.top && mobile.legend.bottom <= mobile.map.top);
+    assert.equal(await gisActionsVisible(), true);
     assert.equal(mobile.overflow, false);
     await viewport(1920, 1080);
-    await choose("inventory-record", earthId);
+    await evaluate(get("map") + ".scrollIntoView({block: 'center'})");
+    const mappedHit = await evaluate(`(() => {
+      const shape = document.querySelector('#objects path.has-video');
+      const badge = [...document.querySelectorAll('.gis-map-badge')].find(item => /^1\\b/.test(item.textContent));
+      const box = shape.getBoundingClientRect();
+      for (const horizontal of [.25, .5, .75]) {
+        for (const vertical of [.25, .5, .75]) {
+          const x = box.left + box.width * horizontal, y = box.top + box.height * vertical;
+          if (document.elementFromPoint(x, y) !== shape) continue;
+          // Put the glyph over the test point so that this click exercises hit testing through the text.
+          badge.removeAttribute('transform');
+          const rect = badge.getBoundingClientRect();
+          const matrix = badge.getScreenCTM().inverse();
+          const from = new DOMPoint(rect.x + rect.width / 2, rect.y + rect.height / 2).matrixTransform(matrix);
+          const to = new DOMPoint(x, y).matrixTransform(matrix);
+          badge.setAttribute('transform', 'translate(' + (to.x - from.x) + ' ' + (to.y - from.y) + ')');
+          return {point: [x, y], passesThrough: document.elementFromPoint(x, y) === shape};
+        }
+      }
+      throw new Error('No exposed hit point for the mapped footprint.');
+    })()`);
+    assert.equal(mappedHit.passesThrough, true);
+    await mouseClick(mappedHit.point);
+    assert.equal(await evaluate("document.querySelector('#objects path.has-video').getAttribute('aria-pressed')"), "true");
+    await evaluate(get("gis-id-query") + ".value = " + JSON.stringify(earthId) +
+      "; " + get("gis-id-search") + ".requestSubmit()");
+    assert.equal(await evaluate(get("object-id") + ".textContent"), "GIS ID " + earthId);
     await until(() => evaluate("!" + get("roof-link-object") + ".disabled"));
     await click("roof-link-object");
     await status("Annotations saved.");
-    await choose("mapped-section", mappedSection);
+    await until(() => evaluate(get("mapped-section") + ".value === " + JSON.stringify(mappedSection)));
     assert.equal(await evaluate(get("mapped-link") + ".textContent"), "Add to existing roof");
+    await evaluate("window.confirm = () => { throw new Error('Unexpected extra confirmation'); }");
     await click("mapped-link");
     await until(() => evaluate(get("mapped-section-summary") + ".textContent.includes('2 distinct frames')"));
+    await evaluate("window.confirm = () => true");
     await clickControl("roof-new");
     await click("photo-actual");
     await evaluate(get("annotation-canvas") + ".scrollIntoView({block: 'center'})");
@@ -783,11 +886,94 @@ async function test() {
     await choose("mapped-section", mappedSection);
     assert.equal(await evaluate(get("mapped-link") + ".disabled"), true);
     assert.match(await evaluate(get("mapped-hint") + ".textContent"), /already has evidence from this frame/);
+    const auditFrame = await evaluate("fetch('/annotations/1').then(r => r.json())");
+    const outstandingId = auditFrame.annotations[1].id;
+    await click("previous");
+    await status("Saved annotations loaded.");
+    await click("open-annotation-audit");
+    await until(() => evaluate(`document.querySelector('#audit-outstanding button')?.textContent
+      .includes('Open Point 2 at 00:00:02.000 · outline #02')`));
+    await choose("incomplete-filter", "assignment");
+    await evaluate(get("next-incomplete-annotation") + ".click()");
+    await until(() => evaluate(get("roof-select") + ".value === " + JSON.stringify(outstandingId)));
+    await status("Saved annotations loaded.");
+    assert.equal(await evaluate(get("roof-select") + ".value"), outstandingId);
+    assert.equal(await evaluate("fetch('/annotations/1').then(r => r.json()).then(r => r.revision)"), auditFrame.revision);
+    assert.equal(await evaluate(get("roof-state-confirmed") + ".textContent"), "GIS link confirmed");
+    assert.equal(await evaluate(get("roof-state-inventory") + ".textContent"), "Inventory assigned");
+    assert.equal(await evaluate(get("roof-state-section") + ".textContent"), "Roof section unassigned");
+    assert.match(await evaluate(get("incomplete-status") + ".textContent"), /Point 2 · #02 · Material review pending/);
+    await evaluate(get("open-inventory-reconciliation") + ".click()");
+    await until(() => evaluate(`Array.from(${get("reconciliation-groups")}.children).some(group =>
+      group.open && group.querySelector('summary').textContent.includes('Classification required'))`));
+    assert.match(await evaluate(get("roof-next-action") + ".textContent"), /Step 4.*physical roof/);
+    await choose("mapped-object", mappedId);
     await evaluate(get("mapped-label") + ".value = 'Separate roof'; " +
       get("mapped-label") + ".dispatchEvent(new Event('input'))");
     await click("mapped-create");
     await until(() => evaluate(get("mapped-section") + ".selectedOptions[0].textContent.startsWith('Separate roof')"));
     assert.match(await evaluate(get("mapped-section-summary") + ".textContent"), /1 distinct frames/);
+    await until(() => evaluate("!" + get("mapped-unlink") + ".disabled"));
+    await clickControl("roof-new");
+    await click("photo-actual");
+    await evaluate(get("annotation-canvas") + ".scrollIntoView({block: 'center'})");
+    for (const [x, y] of [[710, 10], [760, 10], [760, 40]]) await plot(x, y, 3, false);
+    await clickControl("roof-save");
+    await status("Annotations saved.");
+    await choose("gis-local", edited.id);
+    await click("roof-confirm");
+    await click("roof-save");
+    await status("Annotations saved.");
+    const point = await evaluate("fetch('/annotations/1').then(r => r.json())");
+    assert.deepEqual(point.annotations.map(({gis_object_id}) => gis_object_id), [earthId, earthId, edited.id]);
+    const [first, second, third] = point.annotations;
+    assert.equal(point.roof_links[first.id].section, mappedSection);
+    assert.notEqual(point.roof_links[second.id].section, mappedSection);
+    assert.equal(point.roof_links[third.id], undefined);
+    await evaluate(get("annotation-audit") + ".open = true; " +
+      get("inventory-reconciliation") + ".open = true");
+    await until(() => evaluate(get("reconciliation-groups") + ".querySelector('summary') !== null"));
+    assert.match(await evaluate(get("reconciliation-groups") + ".textContent"), /maximum polygons per frame/);
+    assert.match(await evaluate(get("reconciliation-groups") + ".textContent"), /Open polygon/);
+    const simpleReconciliation = `Array.from(${get("reconciliation-groups")}.children)
+      .find(group => group.querySelector('summary').textContent.startsWith(${JSON.stringify(edited.id + " ·")}))`;
+    await until(() => evaluate(`Boolean(${simpleReconciliation})`));
+    await evaluate(`${simpleReconciliation}.open = true`);
+    assert.match(await evaluate(`${simpleReconciliation}.querySelector('summary').textContent`), /Proposal for review/);
+    assert.equal(await evaluate(`${simpleReconciliation}.querySelector('input[type=checkbox]').checked`), true);
+    assert.equal(await evaluate(`${simpleReconciliation}.querySelector('input[autocomplete=off]').value`), "Browser reviewer");
+    const reconciliationButton = (name) => `Array.from(${simpleReconciliation}.querySelectorAll('button'))
+      .find(button => button.textContent === ${JSON.stringify(name)})`;
+    await evaluate(`${reconciliationButton("Preview assignment")}.click()`);
+    await until(() => evaluate(`Boolean(${reconciliationButton("Confirm assignment")})`));
+    assert.equal(await evaluate("fetch('/annotations/1').then(r => r.json()).then(r => r.revision)"), point.revision);
+    await evaluate(`${reconciliationButton("Confirm assignment")}.click()`);
+    await until(() => evaluate(get("reconciliation-status") + ".textContent.includes('Reviewed 1 observations')"));
+    const reconciled = await evaluate("fetch('/annotations/1').then(r => r.json())");
+    assert.deepEqual(reconciled.annotations, point.annotations);
+    assert.ok(reconciled.roof_links[third.id].object.startsWith("inventory:"));
+    assert.ok(reconciled.roof_links[third.id].section);
+    await until(() => evaluate(get("frame-audit-status") + ".textContent === 'All saved polygons are assigned.'"));
+    assert.equal(await evaluate(get("frame-audit-point") + ".textContent.trim()"), "· Point 2 of 2");
+    const frameAuditRows = () => evaluate(`Array.from(${get("frame-audit-table")}.tBodies[0].rows,
+      row => Array.from(row.cells, cell => cell.textContent))`);
+    assert.deepEqual(await frameAuditRows(), [
+      ["#01", "Confirmed", "Assigned", "Assigned"], ["#02", "Confirmed", "Assigned", "Assigned"],
+      ["#03", "Confirmed", "Assigned", "Assigned"],
+    ]);
+    const auditScroll = await evaluate("scrollY");
+    await evaluate(`${get("frame-audit-table")}.tBodies[0].rows[1].cells[2].click()`);
+    assert.equal(await evaluate(get("roof-select") + ".value"), second.id);
+    assert.equal(await evaluate("scrollY"), auditScroll);
+    await evaluate(get("session-operator") + ".dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', altKey: true, shiftKey: true, bubbles: true}))");
+    assert.match(await evaluate(get("frame-audit-point") + ".textContent"), /Point 2 of 2/);
+    await evaluate("document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', altKey: true, shiftKey: true, bubbles: true}))");
+    await until(() => evaluate(get("frame-audit-point") + ".textContent.includes('Point 1 of 2')"));
+    await status("Saved annotations loaded.");
+    await choose("incomplete-filter", "material");
+    await evaluate(get("next-incomplete-frame") + ".click()");
+    await until(() => evaluate(get("incomplete-status") + ".textContent.includes('Point 2')"));
+    assert.match(await evaluate(get("incomplete-status") + ".textContent"), /Material review pending/);
     await send("Page.navigate", {url: withoutObjects});
     await until(() => evaluate(get("object-status") + "?.textContent.includes('Select a building')"));
     await status("Saved annotations loaded.");

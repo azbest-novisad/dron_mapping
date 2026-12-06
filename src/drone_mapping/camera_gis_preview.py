@@ -203,8 +203,13 @@ class PreviewHandler(BaseHTTPRequestHandler):
         if self.path == "/gis-objects" and self.workspace is not None:
             self.gis_request()
             return
-        if self.path in ("/gis-state", "/mapped-roofs", "/frame-bookmarks") and self.workspace is not None:
+        if self.path in ("/gis-state", "/mapped-roofs", "/frame-bookmarks", "/annotation-audit",
+                         "/inventory-reconciliation") and self.workspace is not None:
             self.gis_request()
+            return
+        audit_index = self.annotation_index("annotation-audit")
+        if audit_index is not None:
+            self.annotation_request(audit_index, audit=True)
             return
         index = self.annotation_index()
         if index is not None:
@@ -284,8 +289,8 @@ class PreviewHandler(BaseHTTPRequestHandler):
         return (self.headers.get_all("Host") == [f"127.0.0.1:{self.server.server_port}"]
                 and self.headers.get("Sec-Fetch-Site") not in ("cross-site", "same-site"))
 
-    def annotation_index(self):
-        match = re.fullmatch(r"/annotations/(0|[1-9][0-9]{0,8})", self.path)
+    def annotation_index(self, route="annotations"):
+        match = re.fullmatch(rf"/{route}/(0|[1-9][0-9]{{0,8}})", self.path)
         if self.workspace is not None and match and int(match[1]) < len(self.workspace.times):
             return int(match[1])
         return None
@@ -330,7 +335,8 @@ class PreviewHandler(BaseHTTPRequestHandler):
             return
         index = self.annotation_index()
         gis = self.workspace is not None and self.path in (
-            "/gis-objects", "/inventory-associations", "/gis-recovery", "/frame-bookmarks", "/earth-record")
+            "/gis-objects", "/inventory-associations", "/gis-recovery", "/frame-bookmarks", "/earth-record",
+            "/inventory-reconciliation")
         if index is None and not gis:
             self.send_error(404)
         elif self.headers.get_all("Content-Type") != ["application/json"]:
@@ -370,6 +376,10 @@ class PreviewHandler(BaseHTTPRequestHandler):
                 data = self.workspace.gis_state()
             elif self.path == "/mapped-roofs":
                 data = self.workspace.mapped_roofs()
+            elif self.path == "/annotation-audit":
+                data = self.workspace.annotation_audit()
+            elif self.path == "/inventory-reconciliation":
+                data = self.workspace.reconcile() if body is None else self.workspace.reconcile(json.loads(body))
             elif self.path == "/frame-bookmarks":
                 payload = json.loads(body) if body is not None else None
                 if body is not None and not isinstance(payload, dict):
@@ -388,9 +398,11 @@ class PreviewHandler(BaseHTTPRequestHandler):
             status, data = 500, {"error": "Local GIS storage is unavailable."}
         self.send_content("application/json", json.dumps(data).encode(), status)
 
-    def annotation_request(self, index, body=None):
+    def annotation_request(self, index, body=None, *, audit=False):
         try:
-            if body is None:
+            if audit:
+                data = self.workspace.annotation_audit(index)
+            elif body is None:
                 data = self.workspace.load(index)
             else:
                 frame_key = f"{self.workspace.recording_id}/{self.workspace.times[index]}"
@@ -543,7 +555,8 @@ def create_server(preview: dict, port: int, video_path: Path | None = None, *,
     page = (ASSETS / "index.html").read_text(encoding="utf-8")
     page = page.replace("__WORKSPACE_SCRIPT__", (
         '<script defer src="/workspace.js"></script><script defer src="/gis_editor.js"></script>'
-        '<script defer src="/inventory.js"></script><script defer src="/mapped_roofs.js"></script>'
+         '<script defer src="/inventory.js"></script><script defer src="/mapped_roofs.js"></script>'
+         '<script defer src="/reconciliation.js"></script>'
         if workspace else ""
     ) + ('<script defer src="/playback.js"></script>' if playback else ""))
     if workspace:
@@ -576,7 +589,7 @@ def create_server(preview: dict, port: int, video_path: Path | None = None, *,
         "/preview.js": ("text/javascript; charset=utf-8", (ASSETS / "preview.js").read_bytes()),
     }
     if workspace is not None:
-        for script in ("workspace.js", "gis_editor.js", "inventory.js", "mapped_roofs.js"):
+        for script in ("workspace.js", "gis_editor.js", "inventory.js", "mapped_roofs.js", "reconciliation.js"):
             routes["/" + script] = ("text/javascript; charset=utf-8", (ASSETS / script).read_bytes())
     if playback:
         routes["/playback.js"] = ("text/javascript; charset=utf-8", (ASSETS / "playback.js").read_bytes())

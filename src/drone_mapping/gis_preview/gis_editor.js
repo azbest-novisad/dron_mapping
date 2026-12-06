@@ -48,7 +48,6 @@ window.createGisEditor = function ({
     redo = [];
     field("type").value = object?.object_type ?? "auxiliary";
     field("quality").value = basemap ? object?.geometry_status ?? "approximate" : "approximate";
-    field("operator").value = object?.operator ?? field("operator").value;
     field("evidence").value = object?.evidence ?? "";
     message(basemap ? "" : "No georeferenced orthophoto. Save an approximate outline or a location pending record.");
     refresh();
