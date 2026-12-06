@@ -16,14 +16,18 @@ async function until(check) {
 
 async function test() {
   const browser = spawn(chrome, ["--headless=new", "--remote-debugging-port=0",
-    "--disable-background-networking", "--disable-gpu", "--disable-software-rasterizer",
+    "--disable-background-networking", "--disable-gpu", "--disable-software-rasterizer", "--renderer-process-limit=2",
     "--no-first-run", "--no-default-browser-check",
     "--enable-logging=stderr", "--user-data-dir=" + profile, "about:blank"],
   {stdio: ["ignore", "ignore", "pipe"], windowsHide: true});
   let browserLog = "";
   browser.stderr.on("data", (chunk) => { browserLog = (browserLog + chunk).slice(-4000); });
   let socket;
-  const watchdog = setTimeout(() => { throw new Error("Browser test did not complete"); }, 55000);
+  let lastCommand = "Launch Chromium";
+  const watchdog = setTimeout(() => {
+    browser.kill();
+    throw new Error("Browser test timed out during " + lastCommand);
+  }, 55000);
   try {
     const port = await until(async () => {
       try {
@@ -51,6 +55,7 @@ async function test() {
       requests.clear();
     });
     function send(method, params = {}) {
+      lastCommand = params.expression?.slice(0, 160) ?? method;
       const id = ++identifier;
       return new Promise((resolve, reject) => {
         requests.set(id, ({result, error}) => error ? reject(new Error(method + ": " + error.message)) : resolve(result));
@@ -66,6 +71,138 @@ async function test() {
     }
     const get = (id) => "document.getElementById(" + JSON.stringify(id) + ")";
     const click = (id) => evaluate(get(id) + ".click()");
+    async function verifyRestart() {
+      await viewport(1440, 900);
+      await send("Page.navigate", {url});
+      await until(() => evaluate(get("mapped-object") + "?.options.length > 1"));
+      const sections = await evaluate(`fetch('/mapped-roofs').then(response => response.json()).then(objects =>
+        objects.find(object => object.sections.some(roof => roof.label === 'Synthetic roof')).sections)`);
+      assert.deepEqual(sections.map(roof => [roof.label, roof.frame_count]), [
+        ["Separate roof", 1], ["Synthetic roof", 2],
+      ]);
+      assert.equal(sections[0].frames[0].time_ms, 2000);
+      assert.deepEqual(sections[1].frames.map(frame => frame.time_ms), [1000, 2000]);
+      await evaluate(`(() => {
+        const object = ${get("mapped-object")};
+        object.value = [...object.options].find(option => option.textContent.includes('2 sections')).value;
+        object.dispatchEvent(new Event('change'));
+        const roof = ${get("mapped-section")};
+        roof.value = ${JSON.stringify(sections[1].id)};
+        roof.dispatchEvent(new Event('change'));
+      })()`);
+      assert.match(await evaluate(get("mapped-section-summary") + ".textContent"), /2 distinct frames/);
+      assert.equal(await evaluate("document.querySelectorAll('#mapped-frames li').length"), 2);
+      await status("Saved annotations loaded.");
+      const readState = () => evaluate("fetch('/gis-state').then(response => response.json())");
+      const original = await readState();
+      const northAngle = () => evaluate(get("camera-north-arrow") + ".transform.baseVal.getItem(0).angle");
+      const turn = () => evaluate(get("map-world") + ".transform.baseVal.getItem(0).angle");
+      assert.equal(await turn(), 0);
+      assert.equal(await northAngle(), 315);
+      for (const expected of [45, 135, 225, 315]) {
+        await click("photo-rotate-right");
+        assert.ok(Math.abs(await northAngle() - expected) < 0.001);
+      }
+      const selectTime = async (index) => {
+        await evaluate(`(() => {
+          const timeline = ${get("timeline")};
+          timeline.value = ${index};
+          timeline.dispatchEvent(new Event("input"));
+        })()`);
+        await status("Saved annotations loaded.");
+      };
+      await evaluate("window.confirm = () => false");
+      await click("align-camera");
+      assert.equal(await turn(), 0);
+      await evaluate("window.confirm = () => true");
+      const insideBuilding = () => evaluate(`(() => {
+        const shape = document.querySelector('.object:not(.local-object):not(.imported-object)');
+        const box = shape.getBBox();
+        const pixel = new DOMPoint(box.x + box.width * .75, box.y + box.height * .75)
+          .matrixTransform(shape.getScreenCTM());
+        return [pixel.x, pixel.y];
+      })()`);
+      for (const [index, expected] of [[0, 45], [1, 90], [2, 180], [3, 270]]) {
+        await selectTime(index);
+        await click("north-up");
+        await click("fit");
+        await mouseClick(await insideBuilding());
+        const source = await evaluate(get("object-id") + ".textContent");
+        assert.notEqual(source, "");
+        await click("align-camera");
+        assert.equal(((await turn() % 360) + 360) % 360, expected);
+        assert.equal(await evaluate(get("object-id") + ".textContent"), source);
+        await click("fit-building");
+        await click("gis-select");
+        assert.equal(await evaluate(get("object-id") + ".textContent"), "");
+        await mouseClick(await insideBuilding());
+        assert.equal(await evaluate(get("object-id") + ".textContent"), source);
+        await click("fit");
+        assert.deepEqual(await evaluate(`(() => {
+          const world = ${get("map-world")};
+          const badge = document.querySelector(".gis-map-badge");
+          const matrix = badge.getScreenCTM();
+          return ['#basemap image', '#route path', '#markers .marker', '#objects .local-object',
+            '#objects .imported-object', '#objects .object:not(.local-object):not(.imported-object)']
+            .filter(selector => !world.querySelector(selector))
+            .concat(Math.abs(matrix.b) < 1e-5 && matrix.a > 0 ? [] : ['upright badge']);
+        })()`), []);
+      }
+      const anchor = await insideBuilding();
+      await mouse("mouseWheel", anchor, {deltaX: 0, deltaY: -100});
+      const afterZoom = await insideBuilding();
+      assert.ok(Math.hypot(anchor[0] - afterZoom[0], anchor[1] - afterZoom[1]) < 2);
+      await mouse("mousePressed", afterZoom, {button: "left", buttons: 1, clickCount: 1});
+      await mouse("mouseMoved", [afterZoom[0] + 20, afterZoom[1] - 15], {button: "left", buttons: 1});
+      await mouse("mouseReleased", [afterZoom[0] + 20, afterZoom[1] - 15], {button: "left", clickCount: 1});
+      const afterPan = await insideBuilding();
+      assert.ok(Math.hypot(afterPan[0] - afterZoom[0] - 20, afterPan[1] - afterZoom[1] + 15) < 2);
+      await click("gis-add");
+      const [gx, gy] = await evaluate(`(() => {
+        const matrix = ${get("map-world")}.getScreenCTM().inverse();
+        const point = new DOMPoint(${afterPan[0]}, ${afterPan[1]}).matrixTransform(matrix);
+        return [point.x, point.y];
+      })()`);
+      await mouseClick(afterPan);
+      const vertex = await evaluate("document.querySelector('#gis-draft circle')?.getAttribute('cx')");
+      const vertexY = await evaluate("document.querySelector('#gis-draft circle')?.getAttribute('cy')");
+      assert.ok(Math.hypot(Number(vertex) - gx, Number(vertexY) - gy) < 3);
+      assert.notEqual(vertex, null);
+      const vertexPixel = await evaluate(`(() => {
+        const circle = document.querySelector("#gis-draft circle");
+        const point = new DOMPoint(circle.cx.baseVal.value, circle.cy.baseVal.value)
+          .matrixTransform(circle.getScreenCTM());
+        return [point.x, point.y];
+      })()`);
+      const moved = [vertexPixel[0] + 17, vertexPixel[1] + 12];
+      await mouse("mousePressed", vertexPixel, {button: "left", buttons: 1, clickCount: 1});
+      await mouse("mouseMoved", moved, {button: "left", buttons: 1});
+      await mouse("mouseReleased", moved, {button: "left", clickCount: 1});
+      const movedPixel = await evaluate(`(() => {
+        const circle = document.querySelector("#gis-draft circle");
+        const point = new DOMPoint(circle.cx.baseVal.value, circle.cy.baseVal.value)
+          .matrixTransform(circle.getScreenCTM());
+        return [point.x, point.y];
+      })()`);
+      assert.ok(Math.hypot(moved[0] - movedPixel[0], moved[1] - movedPixel[1]) < 2);
+      await click("gis-cancel");
+      await selectTime(4);
+      assert.equal(await northAngle(), 271);
+      await selectTime(5);
+      assert.equal(await northAngle(), 270);
+      await viewport(390, 844);
+      assert.equal((await layout()).overflow, false);
+      assert.equal(await evaluate(`['camera-compass', 'align-camera', 'north-up'].every(id => {
+        const rect = document.getElementById(id).getBoundingClientRect();
+        return rect.left >= 0 && rect.right <= innerWidth && rect.width > 0;
+      })`), true);
+      await selectTime(6);
+      assert.equal(await evaluate(get("align-camera") + ".disabled"), true);
+      assert.equal(await evaluate(get("camera-compass-status") + ".textContent"), "North unavailable");
+      await click("north-up");
+      assert.equal(await turn(), 0);
+      assert.deepEqual(await readState(), original);
+    }
     const mouse = (type, [x, y], options = {}) => send("Input.dispatchMouseEvent", {type, x, y, ...options});
     async function mouseClick(position) {
       await mouse("mousePressed", position, {button: "left", buttons: 1, clickCount: 1});
@@ -96,9 +233,11 @@ async function test() {
     const layout = () => evaluate(`(() => {
       const rect = (selector) => document.querySelector(selector).getBoundingClientRect().toJSON();
       return {photo: rect('.video-frame'), map: rect('.map-panel'), timeline: rect('.timeline'),
+        steps: rect('#frame-steps'), legend: rect('#roof-legend'),
         list: rect('#annotation-list'), canvas: rect('#annotation-canvas'), viewport: innerHeight,
         technicalOpen: document.querySelector('details').open, overflow: document.documentElement.scrollWidth > innerWidth};
     })()`);
+    if (withoutObjects === "--verify-restart") return await verifyRestart();
     await viewport(1920, 1080);
     await send("Page.navigate", {url});
     await status("Saved annotations loaded.");
@@ -108,15 +247,20 @@ async function test() {
       .filter(label => /^(save(?: annotations)?|close polygon)$/i.test(label))`), ["Save"]);
     for (const [width, height] of [[1920, 1080], [2560, 1440]]) {
       await viewport(width, height);
-      const {photo, map, timeline, list, canvas, viewport: actual, technicalOpen, overflow} = await layout();
+      const {photo, map, timeline, steps, legend, list, canvas, viewport: actual, technicalOpen, overflow} = await layout();
       assert.equal(actual, height);
       assert.equal(photo.top, map.top);
       assert.ok(Math.abs(photo.width / (photo.width + map.width) - 0.6) < 0.02);
-      assert.ok(timeline.top >= photo.bottom && list.top >= map.bottom);
+      assert.ok(timeline.top >= photo.top && timeline.bottom <= canvas.top && list.top >= map.bottom);
+      assert.ok(steps.right <= timeline.left && steps.top < timeline.bottom && steps.bottom > timeline.top);
+      assert.ok(Math.abs(legend.top - canvas.bottom) < 12);
       assert.ok(canvas.height > 0 && canvas.height <= height * 0.5);
       assert.equal(technicalOpen, false);
       assert.equal(overflow, false);
     }
+    assert.equal(await evaluate(`document.querySelectorAll('.timeline.panel').length === 1 &&
+      ${get("frame-steps")}.nextElementSibling.matches('.timeline.panel') &&
+      document.querySelector('.timeline.panel').nextElementSibling.querySelector('#annotation-canvas') !== null`), true);
     const mapView = () => evaluate(`(() => {
       const {x, y, width, height} = document.querySelector("#map").viewBox.baseVal;
       return [x, y, width, height];
@@ -180,6 +324,8 @@ async function test() {
     await click("photo-actual");
     await clickControl("photo-pan");
     await clickControl("roof-new");
+    assert.equal(await evaluate(get("roof-material") + ".value"), "visually_suspected_fibre_cement");
+    assert.equal(await evaluate(get("roof-material") + ".disabled"), false);
     const photoPosition = (x, y, turn, fitPhoto) => evaluate(`(() => {
         const canvas = ${get("annotation-canvas")};
         const rect = canvas.getBoundingClientRect();
@@ -203,6 +349,10 @@ async function test() {
     const revision = () => evaluate("fetch('/annotations/0').then(r => r.json()).then(r => r.revision)");
     assert.equal(await revision(), 1);
     assert.deepEqual(before.polygon, [[500, 10], [550, 10], [550, 40]]);
+    assert.equal(before.material, "visually_suspected_fibre_cement");
+    assert.equal(before.review_status, "draft");
+    assert.equal(before.link_status, "unlinked");
+    assert.match(await evaluate(get("roof-link") + ".textContent"), /^No GIS link/);
     await evaluate(`(() => {
       const control = ${get("panel-width")};
       control.value = 70;
@@ -232,12 +382,25 @@ async function test() {
     await evaluate("document.querySelector('.object').dispatchEvent(new MouseEvent('click'))");
     assert.match(await evaluate(get("object-id") + ".textContent"), /^GIS ID [a-f0-9]{64}$/);
     assert.equal(await evaluate("document.querySelector('.object').getAttribute('aria-pressed')"), "true");
+    assert.match(await evaluate(get("roof-link") + ".textContent"), /Selected GIS object \(not yet linked\)/);
+    assert.equal((await readRecord()).gis_object_id, null);
+    await choose("roof-select", "");
+    assert.equal(await evaluate(get("roof-link") + ".textContent"), "No GIS link");
+    assert.equal(await evaluate(get("roof-confirm") + ".disabled"), true);
+    await choose("roof-select", before.id);
+    await evaluate("document.querySelector('.object').dispatchEvent(new MouseEvent('click'))");
+    await click("roof-propose");
+    assert.match(await evaluate(get("roof-link") + ".textContent"), /^Suggested candidate \(not confirmed\)/);
+    assert.match(await evaluate(get("roof-link") + ".textContent"), /pending save/);
     await click("roof-confirm");
-    assert.equal(await evaluate("document.querySelector('.object').classList.contains('linked')"), true);
+    assert.equal(await evaluate("document.querySelector('.object').classList.contains('linked')"), false);
     await click("roof-save");
     await status("Annotations saved.");
     const linked = await readRecord();
     assert.equal(linked.link_status, "confirmed");
+    assert.equal(await evaluate("document.querySelector('.object').classList.contains('linked')"), true);
+    assert.match(await evaluate(get("roof-link") + ".textContent"), /^Linked GIS object/);
+    assert.doesNotMatch(await evaluate(get("roof-link") + ".textContent"), /pending save|not yet linked/);
     const edit = (field, value) => evaluate(`(() => {
       const element = ${get("roof-" + field)};
       element.value = ${JSON.stringify(value)};
@@ -248,7 +411,7 @@ async function test() {
     await status("Save failed. Local annotation storage is unavailable.");
     assert.equal(await evaluate(get("seconds") + ".textContent"), "00:00:01.000");
     assert.deepEqual(await readRecord(), linked);
-    await edit("material", "visually_suspected_fibre_cement");
+    await edit("material", "unknown");
     await click("photo-rotate-reset");
     await evaluate(`(() => {
       const fetchFromServer = window.fetch;
@@ -269,8 +432,11 @@ async function test() {
     assert.equal(await evaluate(get("seconds") + ".textContent"), "00:00:02.000");
     assert.equal(await revision(), 3);
     assert.equal(await evaluate(get("photo-rotation") + ".textContent"), "270°");
-    assert.equal((await readRecord()).material, "visually_suspected_fibre_cement");
+    assert.equal((await readRecord()).material, "unknown");
     await click("roof-new");
+    assert.equal(await evaluate(get("roof-material") + ".value"), "visually_suspected_fibre_cement");
+    await edit("material", "unknown");
+    assert.equal(await evaluate(get("roof-material") + ".value"), "unknown");
     await click("previous");
     assert.match(await evaluate(get("annotation-status") + ".textContent"), /Add at least three vertices/);
     const anchor = await photoPosition(720, 32, 3, true);
@@ -291,6 +457,8 @@ async function test() {
     await click("previous");
     await status("Saved annotations loaded.");
     assert.equal(await evaluate("fetch('/annotations/1').then(r => r.json()).then(r => r.revision)"), 1);
+    assert.equal(await evaluate("fetch('/annotations/1').then(r => r.json()).then(r => r.annotations[0].material)"),
+      "unknown");
     assert.equal(await evaluate(get("roof-select") + ".value"), before.id);
     await edit("review", "submitted");
     await evaluate(`(() => {
@@ -369,7 +537,8 @@ async function test() {
     const firstLocal = await local();
     assert.match(firstLocal.id, /^local:[a-f0-9-]{36}$/);
     assert.match(await evaluate(get("object-id") + ".title"), /^GIS ID local:/);
-    assert.equal(await evaluate(get("object-id") + ".scrollWidth > " + get("object-id") + ".clientWidth"), true);
+    assert.equal(await evaluate(get("object-id") + ".textContent"), "GIS ID " + firstLocal.id);
+    assert.equal(await evaluate(get("object-id") + ".scrollWidth > " + get("object-id") + ".clientWidth"), false);
     await click("gis-edit");
     await evaluate(get("gis-type") + ".value = 'garage'");
     await click("gis-cancel");
@@ -382,6 +551,7 @@ async function test() {
     assert.equal(edited.id, firstLocal.id);
     assert.equal(edited.revision, 2);
     assert.equal(edited.object_type, "garage");
+    await evaluate("window.confirm = () => true");
     await click("roof-confirm");
     await click("roof-save");
     await status("Annotations saved.");
@@ -418,12 +588,20 @@ async function test() {
     await click("inventory-save");
     await until(() => evaluate(get("inventory-related") + ".textContent.includes('Linked source geometries')"));
     await evaluate("document.querySelector('#inventory-related button').click()");
+    assert.equal((await readRecord()).gis_object_id, edited.id);
+    assert.match(await evaluate(get("roof-link") + ".textContent"), /^Linked GIS object.*Selected GIS object/);
+    await evaluate("window.confirm = () => false");
+    await click("roof-confirm");
+    assert.equal(await evaluate(get("roof-save") + ".disabled"), true);
+    await evaluate("window.confirm = () => true");
     await click("roof-confirm");
     await click("roof-save");
     await status("Annotations saved.");
     assert.equal((await readRecord()).gis_object_id, earthId);
     await until(() => evaluate("document.querySelector('.has-video.has-evidence')"));
-    assert.match(await evaluate(get("roof-legend-summary") + ".textContent"), /#01.*Annotation.*GIS pin.*Inventory inventory:/);
+    assert.match(await evaluate("Array.from(document.querySelectorAll('.gis-map-badge'), e => e.textContent).join(' ')"),
+      /\b1 E\b/);
+    assert.match(await evaluate(get("roof-legend-summary") + ".textContent"), /#01.*Annotation.*Linked GIS object.*pin.*Inventory inventory:/);
     assert.equal(await evaluate("document.querySelectorAll('.imported-point').length"), 0);
     await click("inventory-osm");
     assert.equal(await evaluate("document.querySelectorAll('.imported-point').length"), 1);
@@ -452,7 +630,36 @@ async function test() {
     await click("roof-link-object");
     await until(async () => (await readRecord()).gis_object_id === earthId);
     await status("Annotations saved.");
-    assert.equal((await readRecord()).material, "visually_suspected_fibre_cement");
+    assert.equal((await readRecord()).material, "unknown");
+
+    const mappedId = (await readRecord()).gis_reference.inventory_id;
+    await evaluate(get("roof-guide") + ".open = true");
+    assert.match(await evaluate(get("roof-guide-progress") + ".textContent"), /Current step 4/);
+    await until(() => evaluate(`Array.from(${get("mapped-object")}.options).some(item => item.value === ${JSON.stringify(mappedId)})`));
+    await choose("mapped-object", mappedId);
+    assert.ok(await evaluate("document.querySelector('#map .selected')"));
+    await evaluate(get("mapped-operator") + ".value = 'Browser reviewer'");
+    await evaluate(get("mapped-label") + ".value = 'Synthetic roof'; " +
+      get("mapped-label") + ".dispatchEvent(new Event('input'))");
+    await click("mapped-create");
+    await until(() => evaluate(get("mapped-status") + ".textContent === 'Roof link saved.'"));
+    await until(() => evaluate(get("mapped-frames") + ".textContent.includes('Primary frame')"));
+    assert.match(await evaluate(get("roof-legend-summary") + ".textContent"), /#01.*Annotation.*Inventory.*Roof section/);
+    await click("mapped-unlink");
+    await until(() => evaluate(get("roof-legend-summary") + ".textContent.includes('Roof section unassigned')"));
+    const mappedShape = await evaluate("document.querySelector('#map .selected').getAttribute('aria-label')");
+    await choose("mapped-object", "");
+    await evaluate(`Array.from(document.querySelectorAll('#map .object')).find(shape =>
+      shape.getAttribute('aria-label') === ${JSON.stringify(mappedShape)})
+      .dispatchEvent(new MouseEvent('click', {bubbles:true}))`);
+    assert.equal(await evaluate(get("mapped-object") + ".value"), mappedId);
+    await until(() => evaluate(get("mapped-section") + ".options.length === 2"));
+    const mappedSection = await evaluate(get("mapped-section") + ".options[1].value");
+    await choose("mapped-section", mappedSection);
+    await click("mapped-link");
+    await until(() => evaluate(get("roof-legend-summary") + ".textContent.includes(" + JSON.stringify(mappedSection.slice(0, 8)) + ")"));
+    assert.match(await evaluate(get("roof-guide-progress") + ".textContent"), /Roof linked/);
+    await evaluate(get("roof-guide") + ".open = false");
 
     const player = get("video-player");
     await evaluate(get("playback-panel") + ".open = true");
@@ -463,6 +670,18 @@ async function test() {
       video.addEventListener("seeked", () => resolve(video.currentTime), {once: true});
       video.currentTime = ${time};
     })`);
+    await seek(1.123);
+    await until(() => evaluate("!" + get("bookmark-mark") + ".disabled"));
+    await evaluate(get("bookmark-creator") + ".value = 'Browser reviewer'; " +
+      get("bookmark-reason") + ".value = 'Clear view'; " + get("bookmark-note") + ".value = 'North edge'");
+    await click("bookmark-mark");
+    await until(() => evaluate(get("bookmark-timeline") + ".textContent.includes('Clear view')"));
+    assert.match(await evaluate(get("bookmark-timeline") + ".textContent"), /1\.123 s.*North edge/);
+    await evaluate("document.querySelector('#bookmark-timeline li button:last-child').click()");
+    await until(() => evaluate("!" + get("bookmark-undo") + ".disabled"));
+    await click("bookmark-undo");
+    await until(() => evaluate(get("bookmark-timeline") + ".textContent.includes('Clear view')"));
+    await seek(1);
     await until(() => evaluate(player + ".currentTime >= 0.95 && !" + player + ".seeking"));
     await edit("material", "other");
     await seek(2);
@@ -538,8 +757,37 @@ async function test() {
     await evaluate(get("playback-panel") + ".open = false");
     await viewport(390, 844);
     const mobile = await layout();
-    assert.ok(mobile.map.top >= mobile.photo.bottom && mobile.timeline.top >= mobile.map.bottom);
+    assert.ok(mobile.map.top >= mobile.photo.bottom && mobile.timeline.bottom <= mobile.canvas.top);
+    assert.ok(mobile.steps.bottom <= mobile.timeline.top && mobile.legend.top >= mobile.canvas.bottom);
     assert.equal(mobile.overflow, false);
+    await viewport(1920, 1080);
+    await choose("inventory-record", earthId);
+    await until(() => evaluate("!" + get("roof-link-object") + ".disabled"));
+    await click("roof-link-object");
+    await status("Annotations saved.");
+    await choose("mapped-section", mappedSection);
+    assert.equal(await evaluate(get("mapped-link") + ".textContent"), "Add to existing roof");
+    await click("mapped-link");
+    await until(() => evaluate(get("mapped-section-summary") + ".textContent.includes('2 distinct frames')"));
+    await clickControl("roof-new");
+    await click("photo-actual");
+    await evaluate(get("annotation-canvas") + ".scrollIntoView({block: 'center'})");
+    for (const [x, y] of [[630, 10], [690, 10], [690, 40]]) await plot(x, y, 3, false);
+    assert.equal(await evaluate(get("roof-save") + ".disabled"), false);
+    await clickControl("roof-save");
+    await status("Annotations saved.");
+    await choose("inventory-record", earthId);
+    await until(() => evaluate("!" + get("roof-link-object") + ".disabled"));
+    await click("roof-link-object");
+    await status("Annotations saved.");
+    await choose("mapped-section", mappedSection);
+    assert.equal(await evaluate(get("mapped-link") + ".disabled"), true);
+    assert.match(await evaluate(get("mapped-hint") + ".textContent"), /already has evidence from this frame/);
+    await evaluate(get("mapped-label") + ".value = 'Separate roof'; " +
+      get("mapped-label") + ".dispatchEvent(new Event('input'))");
+    await click("mapped-create");
+    await until(() => evaluate(get("mapped-section") + ".selectedOptions[0].textContent.startsWith('Separate roof')"));
+    assert.match(await evaluate(get("mapped-section-summary") + ".textContent"), /1 distinct frames/);
     await send("Page.navigate", {url: withoutObjects});
     await until(() => evaluate(get("object-status") + "?.textContent.includes('Select a building')"));
     await status("Saved annotations loaded.");
@@ -598,6 +846,18 @@ async function test() {
     await click("recovery-confirm");
     await until(() => evaluate(get("recovery-status") + ".textContent.includes('restored')"));
     assert.match(await evaluate(get("layer-counts") + ".textContent"), /GOOGLE_EARTH 3/);
+    const selectedEarth = await evaluate(get("inventory-record") + ".options[1].value");
+    await evaluate(`(() => {
+      const lookup = ${get("inventory-find-id")};
+      lookup.value = ${JSON.stringify(selectedEarth.slice(0, 28))};
+      lookup.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter"}));
+    })()`);
+    assert.equal(await evaluate(get("object-id") + ".textContent"), "GIS ID " + selectedEarth);
+    await evaluate(get("earth-edit") + ".open = true");
+    await evaluate(get("earth-edit-name") + ".value = 'Working label'; " +
+      get("earth-edit-operator") + ".value = 'Browser reviewer'");
+    await click("earth-edit-save");
+    await until(() => evaluate(get("object-status") + ".textContent === 'Working label'"));
   } catch (error) {
     if (browserLog) console.error(browserLog);
     throw error;

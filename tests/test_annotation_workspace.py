@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 from threading import Thread
+from types import SimpleNamespace
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from uuid import UUID
@@ -74,6 +75,106 @@ def workspace_inputs(tmp_path):
     preview = {"points": points, "objects": objects, "warnings": ["FRAME_TELEMETRY_GAPS"],
                "report_available": True, "reversal_summary": None}
     return preview, video
+
+
+def test_guided_roof_demo_uses_temporary_workspace(monkeypatch, tmp_path):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("requires FFmpeg")
+    monkeypatch.chdir(tmp_path)
+    workspaces = []
+    create_server = gis.create_server
+
+    @contextmanager
+    def inspect(preview, port, video, *, workspace_directory):
+        assert port == 0
+        assert video.parent == workspace_directory.parent
+        assert preview["objects"][0]["feature_id"] == "demo-building"
+        workspaces.append(workspace_directory)
+        with monkeypatch.context() as real:
+            real.setattr(gis, "create_server", create_server)
+            with running(preview, video, workspace_directory) as (request, _):
+                assert (workspace_directory / "annotations.sqlite3").is_file()
+                assert b"Help / How to map roofs" in request("/")[1]
+                assert request("/mapped-roofs") == (200, [])
+                assert request("/frames/0.jpg")[0] == request("/frames/1.jpg")[0] == 200
+        yield SimpleNamespace(server_port=0, serve_forever=lambda: None)
+
+    monkeypatch.setattr(gis, "create_server", inspect)
+    monkeypatch.setattr("sys.argv", ["camera_gis_preview", "--roof-demo", "--port", "0"])
+    gis.main()
+    (workspace,) = workspaces
+    assert not workspace.parent.exists()
+    assert not (tmp_path / "outputs").exists()
+def test_multiframe_roof_identity_and_migration(workspace_inputs, tmp_path):
+    preview, video = workspace_inputs
+    directory = tmp_path / "multiframe"
+    workspace = gis.AnnotationWorkspace(directory, video, dict(preview, flight_id="test-flight-one"))
+    with closing(workspace.connect()) as db, db:
+        db.execute("DROP TABLE roof_frame_links_v1")
+        db.execute("DROP TABLE roof_recording_flights")
+    workspace = gis.AnnotationWorkspace(directory, video, dict(preview, flight_id="test-flight-one"))
+    (backup,) = (directory / "backups").glob("*.sqlite3")
+    with closing(sqlite3.connect(backup)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='roof_frame_links_v1'").fetchone()
+    model = Inventory(workspace)
+    identifier = model.create("building", "Tester", "Synthetic object")
+    section = model.section(identifier, "Main roof", "Tester", "Synthetic roof")
+    alternate = model.section(identifier, "Rear roof", "Tester", "Synthetic roof")
+    prior = model.get(identifier)
+    second_video = tmp_path / "different-recording.mp4"
+    second_video.write_bytes(video.read_bytes() + b"distinct recording")
+    second = gis.AnnotationWorkspace(directory, second_video, dict(preview, flight_id="test-flight-two"))
+    with pytest.raises(ValueError, match="different local flight ID"):
+        gis.AnnotationWorkspace(directory, second_video, dict(preview, flight_id="test-flight-one"))
+    cases = [(workspace, 0, "a" * 32), (workspace, 1, "b" * 32), (second, 0, "c" * 32)]
+    for storage, index, key in cases:
+        storage.dimensions[index] = (1440, 64)
+        annotation = dict(id=key, polygon=[[5, 5], [100, 5], [30, 40]], material="unknown",
+                          review_status="draft", gis_object_id=None, link_status="unlinked")
+        storage.save(index, {"revision": 0, "annotations": [annotation]})
+        action = dict(annotation=key, inventory=identifier, section=section, label=None, operator="Tester")
+        body = {"revision": 1, "annotations": [annotation], "roof_action": action}
+        assert storage.save(index, body)["roof_links"][key] == {"object": identifier, "section": section}
+        storage.save(index, dict(body, revision=2))
+
+    (roof,) = workspace.mapped_roofs()
+    assert roof["id"] == identifier and roof["frame_count"] == 3 and roof["flight_count"] == 2
+    assert roof["unassigned_recordings"] == 0
+    mapped = next(item for item in roof["sections"] if item["id"] == section)
+    assert [row["number"] for row in mapped["frames"]] == [1, 1, 1]
+    assert {row["annotation"] for row in mapped["frames"]} == {case[2] for case in cases}
+    assert mapped["evidence_status"] == "unreviewed frame references"
+    key = cases[0][2]
+    original = workspace.load(0)
+    editable = ("id", "polygon", "material", "review_status", "gis_object_id", "link_status")
+    body = {"revision": original["revision"],
+            "annotations": [{field: original["annotations"][0][field] for field in editable}]}
+    with pytest.raises(ValueError, match="already exists"):
+        workspace.save(0, dict(body, roof_action=dict(action, annotation=key, section=None, label="MAIN ROOF")))
+    with pytest.raises(ValueError, match="Unlink"):
+        workspace.save(0, dict(body, annotations=[]))
+    extra = dict(body["annotations"][0], id="d" * 32)
+    workspace.save(0, dict(body, annotations=[*body["annotations"], extra]))
+    with pytest.raises(ValueError, match="already has evidence from this frame"):
+        workspace.save(0, dict(body, revision=body["revision"] + 1, annotations=[*body["annotations"], extra],
+                               roof_action=dict(action, annotation=extra["id"])))
+    assert workspace.load(0)["revision"] == body["revision"] + 1
+    body["revision"] += 1
+    workspace.save(0, dict(body, roof_action=dict(action, annotation=key, section=alternate)))
+    restarted = gis.AnnotationWorkspace(directory, video, preview)
+    assert restarted.load(0)["roof_links"][key]["section"] == alternate
+    restarted.dimensions[0] = (1440, 64)
+    restarted.save(0, dict(body, revision=body["revision"] + 1,
+                           roof_action=dict(action, annotation=key, inventory=None, section=None)))
+    with closing(restarted.connect()) as db:
+        assert db.execute("SELECT action FROM inventory_audit WHERE entity='roof_frame_link' AND entity_id=? "
+                          "ORDER BY sequence", (key,)).fetchall() == [("link",), ("change",), ("unlink",)]
+        assert db.execute("SELECT count(*) FROM roof_frame_links_v1").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM inventory_evidence").fetchone() == (0,)
+    assert model.get(identifier) == prior
+    assert model.public_projection() == {"objects": []}
+    assert "roof_links" not in restarted.load(0)
 
 
 def test_workspace_http_restart_and_shared_gis_id(workspace_inputs, tmp_path):
@@ -229,11 +330,16 @@ def test_private_gis_revisions_and_links(workspace_inputs, tmp_path):
         assert request("/frames/0.jpg")[0] == 200
         assert request("/annotations/0", {"revision": 0, "annotations": [annotation]})[0] == 200
         relink = dict(annotation, gis_object_id=edited["id"])
-        assert request("/annotations/0", {"revision": 1, "annotations": [relink, dict(relink, id="b" * 32)]})[0] == 400
-        status, saved = request("/annotations/0", {"revision": 1, "annotations": [relink]})
+        status, saved = request("/annotations/0", {"revision": 1, "annotations": [relink, dict(relink, id="b" * 32)]})
         assert status == 200
         assert saved["annotations"][0]["material"] == annotation["material"]
         assert saved["annotations"][0]["gis_reference"] == {"id": edited["id"], "source": "local GIS"}
+        model = Inventory(WorkspaceStorage(directory))
+        canonical = model.create("building", "Tester", "Synthetic canonical object")
+        model.attach(canonical, edited["id"], "Tester", "Test frame counter")
+        assert request("/gis-state")[1]["flags"][edited["id"]]["frame_count"] == 1
+        (mapped,) = request("/mapped-roofs")[1]
+        assert mapped["frame_count"] == 1 and len(mapped["legacy_annotations"]) == 2
     with running(preview, video, directory) as (request, _):
         assert {obj["id"]: obj for obj in request("/gis-objects")[1]} == {
             edited["id"]: edited, pending["id"]: pending,
@@ -247,7 +353,8 @@ def test_private_gis_revisions_and_links(workspace_inputs, tmp_path):
         changes = db.execute("SELECT record FROM gis_object_revisions WHERE id=? ORDER BY revision",
                              (edited["id"],)).fetchall()
         assert [json.loads(row[0]) for row in changes] == [created, edited]
-        _, change = [json.loads(row[0]) for row in db.execute("SELECT record FROM gis_link_revisions ORDER BY revision")]
+        _, change = [json.loads(row[0]) for row in db.execute(
+            "SELECT record FROM gis_link_revisions WHERE annotation_id=? ORDER BY revision", (annotation["id"],))]
         assert change["before"]["reference"]["feature_id"] == "building"
         assert change["after"]["reference"]["id"] == edited["id"]
     os.link(database, directory / "alias.sqlite3")
@@ -334,6 +441,76 @@ def test_recovery_stale_preview_batch_restore_and_active_video_blocker(workspace
         assert db.execute("SELECT COUNT(*) FROM earth_object_revisions").fetchone() == (1,)
         assert db.execute("SELECT action FROM inventory_audit WHERE entity='gis_recovery' ORDER BY sequence"
                           ).fetchall() == [("soft_delete",), ("restore",)]
+
+
+def test_bookmarks_migrate_restart_and_undo(workspace_inputs, tmp_path):
+    preview, video = workspace_inputs
+    directory = tmp_path / "bookmarks"
+    workspace = WorkspaceStorage(directory)
+    with closing(workspace.connect()) as db, db:
+        db.execute("DROP TABLE frame_bookmarks")
+    preview = dict(preview, flight_id="test-flight")
+    key = "ff20132d-0374-4a13-adfc-c4d2b2c3b91f"
+    mark = dict(id=key, action="mark", time_ms=1234, creator="Reviewer", reason="Clear roof", note="North edge")
+    with running(preview, video, directory) as (request, _):
+        status, result = request("/frame-bookmarks", mark)
+        assert status == 200
+        (saved,) = result["bookmarks"]
+        assert saved["flight_id"] == "test-flight" and saved["time_ms"] == 1234
+        assert saved["creator"] == mark["creator"] and saved["note"] == mark["note"]
+        assert request("/frame-bookmarks", mark)[1] == result
+        assert request("/frame-bookmarks", dict(id=key, action="delete"))[1] == {"bookmarks": [], "undo": key}
+    with running(preview, video, directory) as (request, _):
+        assert request("/frame-bookmarks")[1] == {"bookmarks": [], "undo": key}
+        assert request("/frame-bookmarks", dict(id=key, action="undo"))[1] == result
+        assert request("/annotations/0")[1]["annotations"] == []
+        assert request("/mapped-roofs")[1] == []
+    (backup,) = (directory / "backups").glob("*.sqlite3")
+    with closing(sqlite3.connect(backup)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='frame_bookmarks'").fetchone()
+
+
+def test_earth_working_revision_and_single_feature_deactivation(workspace_inputs, tmp_path):
+    preview, video = workspace_inputs
+    directory = tmp_path / "earth-edit"
+    result = import_pin(directory, tmp_path / "editable.kml", preview)
+    with running(preview, video, directory) as (request, _):
+        original = request("/gis-state")[1]["imported"][0]
+        key = original["id"]
+        storage = WorkspaceStorage(directory)
+        model = Inventory(storage)
+        canonical = model.create("other", "Reviewer", "Synthetic published object")
+        model.attach(canonical, key, "Reviewer", "Attach import")
+        with closing(storage.connect()) as db, db:
+            db.execute("UPDATE inventory_objects SET publication_status='approved' WHERE id=?", (canonical,))
+        before = model.get(canonical)
+        edit = dict(id=key, revision=original["revision"], label="Working name", description="Working note",
+                    coordinates=[1.61, 1.38], operator="Reviewer")
+        status, response = request("/earth-record", edit)
+        assert status == 200
+        (updated,) = response["state"]["imported"]
+        assert updated["id"] == key and updated["label"] == edit["label"]
+        assert updated["geometry"]["coordinates"] == edit["coordinates"]
+        assert updated["source_description"] == original["source_description"]
+        assert request("/inventory-associations", {"id": key})[0] == 200
+        assert model.get(canonical) == before
+        assert request("/earth-record", edit)[0] == 409
+        for restoring in (False, True):
+            action = dict(kind="source", id=key, restore=restoring)
+            review = request("/gis-recovery", action)[1]
+            assert review["allowed"] and [item["id"] for item in review["items"]] == [key]
+            assert request("/gis-recovery", dict(action, token=review["token"], operator="Reviewer"))[0] == 200
+            assert request("/gis-state")[1]["imported"] == ([updated] if restoring else [])
+            (batch,) = request("/gis-recovery", {})[1]["batches"]
+            assert batch["id"] == result["batch_id"] and batch["status"] == "active"
+    with closing(sqlite3.connect(directory / "annotations.sqlite3")) as db:
+        prior, current = [json.loads(row[0]) for row in db.execute(
+            "SELECT record FROM earth_object_revisions WHERE id=? ORDER BY revision", (key,))]
+        assert current["original_geometry"] == prior["original_geometry"]
+        assert current["normalized_geometry"] == prior["normalized_geometry"]
+        assert db.execute("SELECT COUNT(*) FROM earth_sources").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM inventory_source_versions WHERE source_id=?", (key,)).fetchone() == (1,)
 
 
 def test_recovery_blocks_evidence_other_sources_and_updated_batches(workspace_inputs, tmp_path):
@@ -436,6 +613,8 @@ def test_editor_events():
 def test_operator_layout_in_chromium(workspace_inputs, tmp_path):
     pytest.importorskip("rasterio")
     pytest.importorskip("PIL.Image")
+    if not shutil.which("ffprobe"):
+        pytest.skip("requires FFprobe for display rotation metadata")
     browser = (os.getenv("WORKSPACE_CHROME") or shutil.which("chrome") or shutil.which("chromium")
                or shutil.which("google-chrome"))
     if not browser and os.name == "nt":
@@ -445,6 +624,11 @@ def test_operator_layout_in_chromium(workspace_inputs, tmp_path):
     preview, video = workspace_inputs
     raster = tmp_path / "local-raster.png"
     compatible = tmp_path / "preview.mp4"
+    tagged = tmp_path / "tagged.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-display_rotation", "90", "-i", str(video),
+                    "-c", "copy", str(tagged)], check=True, capture_output=True, timeout=15)
+    assert gis.media_metadata(tagged)["rotation_clockwise"] == 270
+    video = tagged
     subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-an", "-c:v", "libx264",
                     "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(compatible)],
                    check=True, capture_output=True, timeout=15)
@@ -491,16 +675,31 @@ def test_operator_layout_in_chromium(workspace_inputs, tmp_path):
         with running(without_map, video, tmp_path / "without-layer") as (request, no_layer):
             assert request("/basemap")[0] == 404
             result = subprocess.run(
-                ["node", str(Path(__file__).with_name("workspace_browser.cjs")), str(browser),
+                ["node", "--max-old-space-size=192", str(Path(__file__).with_name("workspace_browser.cjs")), str(browser),
                  str(tmp_path / "profile"), url, no_layer, str(kml), str(kmz)],
                 capture_output=True, text=True, timeout=60,
             )
+    assert result.returncode == 0, result.stderr
+    storage = WorkspaceStorage(directory)
+    import_review = import_source(storage, kml)
+    import_source(storage, kml, expect=import_review["token"], operator="Browser reviewer")
+    orientation_preview = {**preview, "points": [
+        {**preview["points"][0], "seconds": time_ms / 1000, "longitude": 1.2 + time_ms / 4000, "gimbal_yaw": yaw,
+         "gimbal_pitch": -90, "gimbal_roll": 0}
+        for time_ms, yaw in [(500, 315), (750, 270), (1000, 180), (1500, 90), (2000, 359), (2250, 0), (2500, None)]
+    ]}
+    with running(orientation_preview, video, directory, basemap=basemap, preview_video=compatible) as (_, url):
+        result = subprocess.run(
+            ["node", "--max-old-space-size=192", str(Path(__file__).with_name("workspace_browser.cjs")),
+             str(browser), str(tmp_path / "restart-profile"), url, "--verify-restart"],
+            capture_output=True, text=True, timeout=60,
+        )
     assert result.returncode == 0, result.stderr
     with closing(sqlite3.connect(directory / "annotations.sqlite3")) as db:
         rows = db.execute("SELECT time_ms, records FROM frames ORDER BY time_ms").fetchall()
     assert [time_ms for time_ms, _ in rows] == [1000, 2000]
     first, second = [json.loads(records) for _, records in rows]
-    assert len(first) == len(second) == 1
+    assert len(first) == 1 and len(second) == 2
     for actual, expected in zip(first[0]["polygon"], [[510, 12], [550, 10], [550, 40]], strict=True):
         assert actual == pytest.approx(expected, abs=3)
     assert first[0]["link_status"] == "confirmed"

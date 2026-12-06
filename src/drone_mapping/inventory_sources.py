@@ -55,12 +55,14 @@ def members(db):
 
 
 def visible_earth(record):
+    edits = record.get("working_edits", {})
     return {
         "id": record["id"], "source": "Google Earth · " + record["source_file"],
         "source_type": "google_earth", "feature_id": record["source_feature_id"],
-        "label": record["source_name"] or "Placemark " + str(record["metadata"]["placemark_index"]),
+        "label": edits.get("label") or record["source_name"] or "Placemark " + str(record["metadata"]["placemark_index"]),
         "source_description": record["source_description"], "source_file": record["source_file"],
-        "geometry": record["normalized_geometry"], "geometry_type": record["geometry_type"],
+        "working_description": edits.get("description", ""),
+        "geometry": edits.get("geometry", record["normalized_geometry"]), "geometry_type": record["geometry_type"],
         "review_status": record["review_status"], "geometry_issue": record["metadata"]["geometry_issue"],
         "revision": record["revision"], "polygons": [],
     }
@@ -252,6 +254,11 @@ def store_import(storage, filename, raw, incoming, *, source_key=None, operator=
                       "revision": prior["revision"] + 1 if prior else 1, "source_type": "google_earth",
                       "source_file": filename, "source_sha256": checksum, "source_key": key, "origin": "imported",
                       "imported_at": timestamp, "operator": operator.strip()}
+            if prior and "working_edits" in prior:
+                record["working_edits"] = prior["working_edits"]
+                if entry["geometry_type"] != prior["geometry_type"]:
+                    record["working_edits"] = {key: value for key, value in prior["working_edits"].items()
+                                               if key != "geometry"}
             db.execute("INSERT INTO earth_object_revisions VALUES (?, ?, ?, ?)",
                        (record["id"], record["revision"], key, canonical_json(record)))
             national.register_gis_source(db, record, operator, "Import Google Earth source revision")

@@ -29,3 +29,11 @@ sync_report.json
 azbest_reference*
 *.sqlite3
 *.sqlite3-*
+
+# Local AI tool skill installations
+/.agents/
+/.claude/
+/.codeartsdoer/
+/.continue/
+/.terramind/
+/skills-lock.json

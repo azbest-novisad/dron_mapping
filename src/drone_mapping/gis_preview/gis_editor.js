@@ -37,7 +37,7 @@ window.createGisEditor = function ({
 
   function list() {
     field("local").replaceChildren(new Option("Choose a local object", ""), ...Array.from(objects.values(),
-      ({id, label}) => new Option(label + " · " + id.slice(6, 14) + "…", id)));
+      ({id, label}) => new Option(label + " · " + id, id)));
     field("local").value = objects.has(current?.id) ? current.id : "";
   }
 

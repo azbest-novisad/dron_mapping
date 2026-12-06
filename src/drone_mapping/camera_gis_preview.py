@@ -12,6 +12,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore
 from urllib.parse import unquote
 
@@ -202,7 +203,7 @@ class PreviewHandler(BaseHTTPRequestHandler):
         if self.path == "/gis-objects" and self.workspace is not None:
             self.gis_request()
             return
-        if self.path == "/gis-state" and self.workspace is not None:
+        if self.path in ("/gis-state", "/mapped-roofs", "/frame-bookmarks") and self.workspace is not None:
             self.gis_request()
             return
         index = self.annotation_index()
@@ -328,7 +329,8 @@ class PreviewHandler(BaseHTTPRequestHandler):
                 self.earth_import(body)
             return
         index = self.annotation_index()
-        gis = self.workspace is not None and self.path in ("/gis-objects", "/inventory-associations", "/gis-recovery")
+        gis = self.workspace is not None and self.path in (
+            "/gis-objects", "/inventory-associations", "/gis-recovery", "/frame-bookmarks", "/earth-record")
         if index is None and not gis:
             self.send_error(404)
         elif self.headers.get_all("Content-Type") != ["application/json"]:
@@ -366,6 +368,15 @@ class PreviewHandler(BaseHTTPRequestHandler):
                 data = self.workspace.recovery_request(json.loads(body))
             elif self.path == "/gis-state":
                 data = self.workspace.gis_state()
+            elif self.path == "/mapped-roofs":
+                data = self.workspace.mapped_roofs()
+            elif self.path == "/frame-bookmarks":
+                payload = json.loads(body) if body is not None else None
+                if body is not None and not isinstance(payload, dict):
+                    raise ValueError("Invalid frame bookmark")
+                data = self.workspace.bookmarks(payload)
+            elif self.path == "/earth-record":
+                data = self.workspace.edit_earth(json.loads(body))
             else:
                 data = self.workspace.load_objects() if body is None else self.workspace.save_object(json.loads(body))
             status = 200
@@ -472,20 +483,25 @@ def parse_range(headers, size):
     return (start, end) if start <= end else None
 
 
-def media_codec(path):
+def media_metadata(path):
     ffprobe = shutil.which("ffprobe")
     if ffprobe:
         try:
             result = subprocess.run([ffprobe, "-v", "error", "-protocol_whitelist", "file", "-f", "mov",
                                      "-enable_drefs", "0", "-select_streams", "v:0",
-                                     "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(path)],
+                                     "-show_entries", "stream=codec_name:stream_side_data=rotation:format=duration",
+                                     "-of", "json", str(path)],
                                     capture_output=True, text=True, timeout=5)
-            codec = result.stdout.strip()
-            if result.returncode == 0 and re.fullmatch(r"[a-z0-9_]+", codec):
-                return codec
-        except (OSError, subprocess.TimeoutExpired):
+            if result.returncode == 0:
+                metadata = json.loads(result.stdout)
+                stream = next(iter(metadata.get("streams", [])), {})
+                duration = float(metadata.get("format", {}).get("duration", 0))
+                rotation = next((side["rotation"] for side in stream.get("side_data_list", []) if "rotation" in side), None)
+                return {"codec": stream.get("codec_name"), "duration": duration if 0 < duration < 2**43 else None,
+                        "rotation_clockwise": -rotation % 360 if isinstance(rotation, (int, float)) else None}
+        except (ValueError, OSError, subprocess.TimeoutExpired):
             pass
-    return None
+    return {"codec": None, "duration": None, "rotation_clockwise": None}
 
 
 def create_server(preview: dict, port: int, video_path: Path | None = None, *,
@@ -496,6 +512,7 @@ def create_server(preview: dict, port: int, video_path: Path | None = None, *,
     workspace = None
     media = {}
     playback = None
+    frame_rotation = None
     if workspace_directory is not None and video_path is None:
         raise ValueError("--workspace requires --video")
     if video_path is not None:
@@ -511,17 +528,22 @@ def create_server(preview: dict, port: int, video_path: Path | None = None, *,
                    else [point["seconds"] for point in preview["points"]])
         video = (path, ffmpeg, seconds, BoundedSemaphore(2))
         media["/video.mp4"] = path
-        playback = {"source": "/video.mp4", "codec": media_codec(path), "preview": False}
+        playback = {"source": "/video.mp4", **media_metadata(path), "preview": False}
+        frame_rotation = playback["rotation_clockwise"]
+        if workspace and playback["duration"] is not None:
+            workspace.duration_ms = round(playback["duration"] * 1000)
     if preview_video is not None:
         path = preview_video.resolve(strict=True)
         if video is None or path.suffix.lower() != ".mp4" or not path.is_file():
             raise ValueError("--preview-video requires the original --video and a local preview MP4")
         media["/preview-video.mp4"] = path
-        playback = {"source": "/preview-video.mp4", "codec": media_codec(path), "preview": True}
+        playback = {"source": "/preview-video.mp4", **media_metadata(path), "preview": True}
+    if playback:
+        playback["bookmarks"] = workspace is not None
     page = (ASSETS / "index.html").read_text(encoding="utf-8")
     page = page.replace("__WORKSPACE_SCRIPT__", (
         '<script defer src="/workspace.js"></script><script defer src="/gis_editor.js"></script>'
-        '<script defer src="/inventory.js"></script>'
+        '<script defer src="/inventory.js"></script><script defer src="/mapped_roofs.js"></script>'
         if workspace else ""
     ) + ('<script defer src="/playback.js"></script>' if playback else ""))
     if workspace:
@@ -539,6 +561,7 @@ def create_server(preview: dict, port: int, video_path: Path | None = None, *,
             layers = [{**layer, "name": f"GIS layer {index}"} for index, layer in enumerate(layers, 1)]
         data = json.dumps({**preview, "objects": objects, "object_layers": layers, "video_available": video is not None,
                            "playback": playback,
+                           "frame_rotation": frame_rotation,
                            "workspace_enabled": workspace is not None,
                            "local_objects": state["manual"], "earth_objects": state["imported"], "gis_flags": state["flags"],
                            "basemap": basemap.metadata if basemap else None,
@@ -553,7 +576,7 @@ def create_server(preview: dict, port: int, video_path: Path | None = None, *,
         "/preview.js": ("text/javascript; charset=utf-8", (ASSETS / "preview.js").read_bytes()),
     }
     if workspace is not None:
-        for script in ("workspace.js", "gis_editor.js", "inventory.js"):
+        for script in ("workspace.js", "gis_editor.js", "inventory.js", "mapped_roofs.js"):
             routes["/" + script] = ("text/javascript; charset=utf-8", (ASSETS / script).read_bytes())
     if playback:
         routes["/playback.js"] = ("text/javascript; charset=utf-8", (ASSETS / "playback.js").read_bytes())
@@ -563,9 +586,39 @@ def create_server(preview: dict, port: int, video_path: Path | None = None, *,
     )
 
 
+def serve_roof_demo(port: int) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise ValueError("--roof-demo requires FFmpeg")
+    with TemporaryDirectory(prefix="guided-roof-demo-") as temporary:
+        directory = Path(temporary)
+        video = directory / "synthetic.mp4"
+        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=0x53634a:s=640x360:r=2:d=3",
+                        "-vf", "drawbox=x=160:y=85:w=240:h=120:color=0xc1aa8a:t=fill,"
+                        "drawbox=x=410:y=130:w=95:h=75:color=0xa66e57:t=fill",
+                        "-threads", "1", "-c:v", "mpeg4", str(video)], check=True, timeout=15)
+        layer = directory / "synthetic-buildings.geojson"
+        layer.write_text(json.dumps({"type": "FeatureCollection", "features": [{
+            "type": "Feature", "id": "demo-building", "geometry": {
+                "type": "Polygon", "coordinates": [[[1, 1], [1.001, 1], [1.001, 1.001], [1, 1.001], [1, 1]]],
+            },
+        }]}), encoding="utf-8")
+        preview = {
+            "points": [{**dict.fromkeys(FIELDS), "seconds": time, "latitude": 1.0005, "longitude": longitude}
+                       for time, longitude in [(1, 1.0002), (2, 1.0008)]],
+            "objects": load_objects(layer, include_original=True),
+            "warnings": ["Synthetic roof mapping demo"], "report_available": False, "reversal_summary": None,
+        }
+        with create_server(preview, port, video, workspace_directory=directory / "workspace") as server:
+            print(f"Synthetic roof mapping demo: http://127.0.0.1:{server.server_port}/", flush=True)
+            server.serve_forever()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Local DJI camera GIS preview and roof annotation workspace.")
-    parser.add_argument("--manifest", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--manifest", type=Path)
+    mode.add_argument("--roof-demo", action="store_true", help="Practice with a synthetic video and temporary SQLite")
     parser.add_argument("--report", type=Path, help="Defaults to adjacent sync_report.json when present")
     parser.add_argument("--objects", action="append", type=Path, default=[],
                         help="Local GeoJSON polygon layer (repeat for multiple layers)")
@@ -577,17 +630,25 @@ def main() -> None:
     parser.add_argument("--video", type=Path, help="Original local MP4 (requires FFmpeg)")
     parser.add_argument("--preview-video", type=Path, help="Optional compatible local MP4 with the same timeline")
     parser.add_argument("--workspace", action="store_true", help="Enable local annotation and review")
+    parser.add_argument("--flight-id", help="Private flight ID shared by recordings from the same flight")
     parser.add_argument("--port", type=int, default=8766, help="Loopback port (0 chooses a free port)")
     args = parser.parse_args()
-    report = args.report
-    if report is None:
-        adjacent = args.manifest.with_name("sync_report.json")
-        if adjacent.is_file():
-            report = adjacent
     try:
+        if args.roof_demo:
+            serve_roof_demo(args.port)
+            return
+        report = args.report
+        if report is None:
+            adjacent = args.manifest.with_name("sync_report.json")
+            if adjacent.is_file():
+                report = adjacent
+        if args.flight_id is not None and not args.workspace:
+            raise ValueError("--flight-id requires --workspace")
         preview = load_preview(args.manifest, report, object_paths=args.objects,
                                objects_crs=args.objects_crs, video_path=args.video, private_sources=args.workspace,
                                report_layer_errors=True)
+        if args.flight_id is not None:
+            preview["flight_id"] = args.flight_id
         options = {"workspace_directory": Path("outputs/annotation_workspace")} if args.workspace else {}
         if args.preview_video is not None:
             options["preview_video"] = args.preview_video
@@ -601,7 +662,7 @@ def main() -> None:
             server.serve_forever()
     except KeyboardInterrupt:
         pass
-    except (ValueError, OSError, OverflowError, ProjError, sqlite3.Error) as exc:
+    except (ValueError, OSError, OverflowError, ProjError, sqlite3.Error, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
 
 

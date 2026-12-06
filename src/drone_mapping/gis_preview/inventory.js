@@ -7,12 +7,18 @@ window.createInventoryPanel = function ({imports, select, focus, refresh, highli
     : obj.id.startsWith("local:") ? "manual" : "osm";
   const label = (obj) => type(obj).toUpperCase() + " · " + (obj.label || obj.id);
   const record = field("record");
+  const findRecord = field("find-id");
   const details = field("details");
   const recovery = setupRecovery((state) => {
     list(state.imported);
     applyState(state);
   });
-  let current, anchor, target, sequence = 0, saving = false;
+  let current, anchor, target, records = [], sequence = 0, saving = false;
+  const edit = setupEarthEdit((state) => {
+    list(state.imported);
+    applyState(state);
+    recovery.reload();
+  });
   const message = (text) => { field("message").textContent = text; };
   const request = async (payload) => {
     const response = await fetch("/inventory-associations", {
@@ -32,7 +38,7 @@ window.createInventoryPanel = function ({imports, select, focus, refresh, highli
     root.append(heading);
     for (const item of items) {
       const button = document.createElement("button");
-      button.textContent = label(item);
+      button.textContent = label(item) + " · " + item.id;
       button.title = item.id;
       button.onclick = () => action(item.id);
       root.append(button);
@@ -64,6 +70,7 @@ window.createInventoryPanel = function ({imports, select, focus, refresh, highli
 
   async function selected(obj) {
     recovery.selected(obj);
+    edit.selected(obj?.source_type === "google_earth" ? obj : null);
     const version = ++sequence;
     current = obj ? {obj} : null;
     if (anchor && !saving) target = null;
@@ -116,12 +123,24 @@ window.createInventoryPanel = function ({imports, select, focus, refresh, highli
 
   field("sources").hidden = false;
   function list(objects) {
+    records = objects;
     record.replaceChildren(new Option("Choose a record", ""), ...objects.map((obj) =>
-      new Option(obj.label + " · " + obj.id.slice(6, 14), obj.id)));
+      new Option(obj.label + " · " + obj.id, obj.id)));
     record.disabled = !objects.length;
   }
   list(imports);
   record.onchange = () => { select(record.value); focus(record.value); };
+  findRecord.onkeydown = (event) => {
+    if (event.key !== "Enter") return;
+    const query = findRecord.value.trim().toLowerCase();
+    const matches = records.filter(({id}) => query && id.toLowerCase().startsWith(query));
+    findRecord.setCustomValidity(matches.length === 1 ? "" :
+      matches.length ? "Enter more of the GIS ID." : "No active Google Earth record matches this ID.");
+    if (!findRecord.reportValidity()) return;
+    select(matches[0].id);
+    focus(matches[0].id);
+  };
+  findRecord.oninput = () => findRecord.setCustomValidity("");
   for (const name of ["osm", "manual", "imported", "video", "verified"]) field(name).onchange = refresh;
   field("start").onclick = start;
   field("cancel").onclick = finish;
@@ -157,6 +176,56 @@ window.createInventoryPanel = function ({imports, select, focus, refresh, highli
     field(type(obj)).checked && (!flags.video_linked || field("video").checked)
       && (!flags.verified || field("verified").checked)};
 };
+
+function setupEarthEdit(onChange) {
+  const get = (name) => document.getElementById("earth-edit-" + name);
+  const panel = document.getElementById("earth-edit");
+  const save = get("save");
+  let active, pending = false;
+  save.onclick = async () => {
+    if (!active || pending) return;
+    const target = active;
+    const point = target.geometry?.type === "Point";
+    const coordinates = point ? [get("longitude").valueAsNumber, get("latitude").valueAsNumber] : null;
+    if (point && (coordinates.some((value) => !Number.isFinite(value)) ||
+        !get("longitude").reportValidity() || !get("latitude").reportValidity())) {
+      get("status").textContent = "Enter a valid longitude and latitude.";
+      return;
+    }
+    pending = save.disabled = true;
+    try {
+      const response = await fetch("/earth-record", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({id: target.id, revision: target.revision, label: get("name").value,
+          description: get("description").value, operator: get("operator").value, coordinates}),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Could not edit the record.");
+      onChange(result.state);
+      if (active?.id === target.id) get("status").textContent = "Record revision saved.";
+    } catch (error) {
+      if (active?.id === target.id) get("status").textContent = error.message;
+    } finally {
+      pending = save.disabled = false;
+    }
+  };
+  return {selected(obj) {
+    if (obj?.id === active?.id && obj?.revision === active?.revision) return;
+    if (obj?.id !== active?.id) panel.open = false;
+    active = obj;
+    panel.hidden = !obj;
+    get("status").textContent = "";
+    if (!obj) return;
+    get("name").value = obj.label;
+    get("description").value = obj.working_description ?? "";
+    const point = obj.geometry?.type === "Point";
+    get("point").hidden = !point;
+    if (point) {
+      get("longitude").value = obj.geometry.coordinates[0];
+      get("latitude").value = obj.geometry.coordinates[1];
+    }
+  }};
+}
 
 function setupEarthImport(onImport) {
   const get = (name) => document.getElementById("earth-" + name);
