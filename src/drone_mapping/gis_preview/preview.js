@@ -27,6 +27,25 @@ const workspace = workspace_enabled ? window.createAnnotationEditor([...objects,
 let gisEditor, inventory, player, mappedRoofs;
 let flags = gis_flags;
 let filterCache;
+const sessionOperator = byId("session-operator");
+const operatorStorageKey = "azbest.operator";
+if (workspace) {
+  const operatorInputs = [...document.querySelectorAll('input[id$="-operator"]')];
+  byId("session-operator-field").hidden = false;
+  try { sessionOperator.value = sessionStorage.getItem(operatorStorageKey) ?? ""; } catch {}
+  for (const input of operatorInputs) input.value = sessionOperator.value;
+  document.addEventListener("input", (event) => {
+    if (!operatorInputs.includes(event.target) && !event.target.matches?.("[data-session-operator]")) return;
+    const value = event.target.value;
+    for (const input of [...operatorInputs, ...document.querySelectorAll("[data-session-operator]")]) {
+      if (input !== event.target && input.value !== value) {
+        input.value = value;
+        input.dispatchEvent(new Event("input"));
+      }
+    }
+    try { sessionStorage.setItem(operatorStorageKey, value); } catch {}
+  });
+}
 if (workspace) {
   byId("panel-width-control").hidden = false;
   byId("panel-width").addEventListener("input", (event) => {
@@ -387,6 +406,7 @@ function makeBuilding(building) {
   shape.classList.toggle("selected", active);
   shape.setAttribute("aria-pressed", String(active));
   shape.classList.toggle("linked", isLinked(id));
+  shape.classList.toggle("linked-source", id === linkedId);
   shape.classList.toggle("has-video", Boolean(flags[id]?.video_linked));
   shape.classList.toggle("has-evidence", Boolean(flags[id]?.verified));
   const title = svg("title", {});
@@ -469,6 +489,7 @@ function drawBuildings(viewport, pixelsPerUnit) {
     const badge = objectBadges.get(building);
     if (badge) {
       badge.setAttribute("font-size", 12 / pixelsPerUnit);
+      badge.setAttribute("stroke-width", 2 / pixelsPerUnit);
       badge.setAttribute("transform", `rotate(${-mapRotation} ${badge.getAttribute("x")} ${badge.getAttribute("y")})`);
     }
   }
@@ -478,8 +499,11 @@ workspace?.onLink((id, geometry, inventoryId) => {
   linkedId = id;
   linkedGeometry = geometry;
   linkedInventory = inventoryId;
-  objectElements.forEach((shape, building) =>
-    shape.classList.toggle("linked", isLinked(building.object.id)));
+  byId("open-inventory-reconciliation").hidden = !id;
+  objectElements.forEach((shape, building) => {
+    shape.classList.toggle("linked", isLinked(building.object.id));
+    shape.classList.toggle("linked-source", building.object.id === id);
+  });
 });
 selectObject(null);
 
@@ -534,6 +558,17 @@ function drawMap() {
 }
 
 let loadingFrame = false;
+let auditTarget;
+function openAuditAnnotation(target, status = byId("audit-status"), reveal = false) {
+  if (workspace.selectSaved(target.annotation)) {
+    const canvas = byId("annotation-canvas");
+    if (reveal) canvas.scrollIntoView({block: "nearest"});
+    canvas.focus({preventScroll: true});
+  } else {
+    status.textContent = "Could not select that saved polygon. Reload saved annotations and try again.";
+  }
+}
+
 function loadFrame() {
   if (loadingFrame) return;
   loadingFrame = true;
@@ -546,11 +581,23 @@ function loadFrame() {
     if (index !== selected) {
       loadFrame();
     } else if (loaded) {
-      if (workspace) workspace.open(index, image);
+      if (workspace) {
+        const target = auditTarget;
+        workspace.open(index, image).then((ok) => {
+          if (!ok && index === selected) refreshFrameAudit(index);
+          if (target && target === auditTarget && index === selected) {
+            auditTarget = null;
+            openAuditAnnotation(target, byId(target.statusId ?? "audit-status"), target.reveal);
+          }
+        });
+      }
       else byId("frame-image").replaceChildren(image);
       byId("frame-status").textContent = workspace ? "" : "Requested video time " + time;
     } else {
+      if (auditTarget) byId("audit-status").textContent = "Could not load the frame for that annotation.";
+      auditTarget = null;
       byId("frame-status").textContent = "Frame unavailable at " + time + ".";
+      if (workspace) refreshFrameAudit(index);
     }
   }
   image.addEventListener("load", () => finish(true));
@@ -560,6 +607,13 @@ function loadFrame() {
 
 let switchingFrame = false;
 let requestedFrame;
+if (workspace) document.addEventListener("keydown", (event) => {
+  if (!event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey ||
+    event.repeat || event.defaultPrevented || event.target.closest?.("input, select, textarea, button, [contenteditable]")) return;
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  event.preventDefault();
+  select(selected + (event.key === "ArrowRight" ? 1 : -1), "timeline");
+});
 function select(index, source) {
   if (switchingFrame) {
     if (source === "timeline" || source === "video") requestedFrame = {index, source};
@@ -591,7 +645,8 @@ function select(index, source) {
   }
 }
 
-function showFrame(index, source) {
+function showFrame(index, source, target = null) {
+  auditTarget = target;
   selected = index;
   player?.frame(index, source === "video");
   if (workspace) selectObject(null);
@@ -599,6 +654,7 @@ function showFrame(index, source) {
   slider.value = String(index);
   slider.setAttribute("aria-valuetext", videoTime(point.seconds));
   byId("position").textContent = "Point " + (index + 1) + " of " + points.length;
+  if (workspace) resetFrameAudit(index);
   byId("seconds").textContent = videoTime(point.seconds);
   for (const field of ["latitude", "longitude", "relative_height", "aircraft_yaw", "gimbal_yaw", "gimbal_pitch", "gimbal_roll"]) {
     const unit = field === "relative_height" ? " m" : "°";
@@ -808,15 +864,254 @@ if (workspace && window.createGisEditor) {
     },
   });
 }
+let frameAuditRequest = 0;
+const frameAuditLabels = {
+  total: "Saved annotations", confirmed: "Confirmed GIS links", proposed: "Suggested GIS links",
+  unlinked: "No GIS link", inventory_assigned: "Inventory assignments", section_assigned: "Roof assignments",
+  distinct_buildings: "Distinct inventory objects", distinct_sections: "Distinct roof sections",
+};
+
+function resetFrameAudit(index) {
+  frameAuditRequest++;
+  byId("frame-audit-point").textContent = "· Point " + (index + 1) + " of " + points.length;
+  byId("frame-audit-counts").replaceChildren();
+  byId("frame-audit-table").hidden = true;
+  byId("frame-audit-table").tBodies[0].replaceChildren();
+  byId("frame-audit-status").textContent = "Loading saved annotations…";
+  byId("frame-audit-status").dataset.tone = "neutral";
+}
+
+async function refreshFrameAudit(index) {
+  if (index !== selected) return;
+  const request = ++frameAuditRequest;
+  const status = byId("frame-audit-status");
+  try {
+    const response = await fetch("/annotation-audit/" + index);
+    if (!response.ok) throw new Error("Frame audit unavailable");
+    const {counts, observations} = await response.json();
+    if (request !== frameAuditRequest || index !== selected) return;
+    const summary = Object.entries(frameAuditLabels).flatMap(([key, label]) => {
+      const term = document.createElement("dt");
+      const count = document.createElement("dd");
+      term.textContent = label;
+      count.textContent = counts[key];
+      return [term, count];
+    });
+    byId("frame-audit-counts").replaceChildren(...summary);
+    const table = byId("frame-audit-table");
+    const rows = observations.map((entry) => {
+      const row = document.createElement("tr");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "#" + String(entry.number).padStart(2, "0");
+      button.setAttribute("aria-label", "Select polygon " + button.textContent);
+      const heading = document.createElement("th");
+      heading.scope = "row";
+      heading.append(button);
+      row.append(heading);
+      for (const value of [
+        {confirmed: "Confirmed", proposed: "Suggested", unlinked: "Unlinked"}[entry.gis],
+        entry.inventory ? "Assigned" : "Unassigned", entry.section ? "Assigned" : "Unassigned",
+      ]) {
+        const cell = row.insertCell();
+        cell.textContent = value;
+        cell.dataset.tone = value === "Assigned" || value === "Confirmed" ? "success" : "warning";
+      }
+      row.addEventListener("click", () => {
+        if (index !== selected || switchingFrame || loadingFrame || !workspace.canOpenAuditAnnotation()) {
+          status.textContent = "Finish loading or save or cancel edits before selecting a saved polygon.";
+          return;
+        }
+        openAuditAnnotation(entry, status);
+      });
+      return row;
+    });
+    table.tBodies[0].replaceChildren(...rows);
+    table.hidden = !rows.length;
+    status.textContent = !rows.length ? "No saved annotations at this point."
+      : counts.confirmed === counts.total && counts.inventory_assigned === counts.total &&
+        counts.section_assigned === counts.total ? "All saved polygons are assigned." : "";
+    status.dataset.tone = rows.length && status.textContent ? "success" : "neutral";
+  } catch {
+    if (request !== frameAuditRequest) return;
+    byId("frame-audit-counts").replaceChildren();
+    byId("frame-audit-table").hidden = true;
+    status.textContent = "Unable to load the frame audit. Reload saved annotations to retry.";
+    status.dataset.tone = "error";
+  }
+}
+
+workspace?.onSavedFrame(refreshFrameAudit);
+
+function createAnnotationAudit() {
+  const panel = byId("annotation-audit");
+  const status = byId("audit-status");
+  const counts = byId("audit-counts");
+  const outstanding = byId("audit-outstanding");
+  const labels = {
+    total: "Saved video annotations",
+    confirmed: "Confirmed GIS links", proposed: "Suggested GIS links awaiting confirmation", unlinked: "No GIS link",
+    inventory_assigned: "Annotations with inventory assigned", inventory_unassigned: "Annotations without inventory",
+    section_assigned: "Annotations with a roof section assigned", section_unassigned: "Annotations without a roof section",
+    distinct_frames: "Distinct frames with saved annotations", distinct_buildings: "Distinct assigned inventory objects",
+    distinct_sections: "Distinct assigned roof sections",
+  };
+  const actions = byId("roof-legend").parentElement;
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => {
+      document.documentElement.style.scrollPaddingTop = actions.offsetHeight + 8 + "px";
+    }).observe(actions);
+  }
+  let latest = 0;
+  function openEntry(entry, status, reveal = false) {
+    if (switchingFrame || loadingFrame || auditTarget || !workspace.canOpenAuditAnnotation()) {
+      status.textContent = "Finish loading or save or cancel your current edits before opening another polygon.";
+      status.dataset.tone = "warning";
+      return false;
+    }
+    player?.pause();
+    if (entry.index === selected) openAuditAnnotation(entry, status, reveal);
+    else {
+      workspace.leave();
+      showFrame(entry.index, "timeline", {...entry, statusId: status.id, reveal});
+    }
+    return true;
+  }
+  let navigating = false;
+  async function nextIncomplete(nextFrame) {
+    const status = byId("incomplete-status");
+    if (navigating) return;
+    navigating = true;
+    const index = selected, annotation = workspace.selectedSaved();
+    try {
+      const response = await fetch("/annotation-audit");
+      if (!response.ok) throw new Error();
+      const audit = await response.json();
+      if (index !== selected || annotation !== workspace.selectedSaved()) return;
+      const filter = byId("incomplete-filter").value;
+      const eligible = audit.incomplete.filter((entry) => entry.index !== null &&
+        (filter === "all" || (filter === "gis" && entry.gis !== "confirmed") ||
+          (filter === "assignment" && (!entry.inventory || !entry.section)) ||
+          (filter === "material" && entry.material_review)));
+      const number = workspace.selectedNumber();
+      const later = eligible.find((entry) => entry.index > index ||
+        (!nextFrame && entry.index === index && entry.number > number));
+      const target = later ?? eligible.find((entry) => nextFrame ? entry.index !== index : entry.annotation !== annotation);
+      if (target && openEntry(target, status)) {
+        status.dataset.tone = "neutral";
+        status.textContent = "Point " + (target.index + 1) + " · #" + String(target.number).padStart(2, "0") +
+          (target.material_review ? " · Material review pending" : "");
+      } else if (!target) {
+        status.dataset.tone = "neutral";
+        status.textContent = nextFrame ? "No other point matches this filter." : "No other saved polygon matches this filter.";
+      }
+    } catch {
+      status.dataset.tone = "error";
+      status.textContent = "Unable to load incomplete work. Try again.";
+    } finally {
+      navigating = false;
+    }
+  }
+  byId("next-incomplete-annotation").addEventListener("click", () => nextIncomplete(false));
+  byId("next-incomplete-frame").addEventListener("click", () => nextIncomplete(true));
+  async function refresh() {
+    if (!panel.open) return;
+    const request = ++latest;
+    status.textContent = "Loading saved annotation audit…";
+    status.dataset.tone = "neutral";
+    try {
+      const response = await fetch("/annotation-audit");
+      if (!response.ok) throw new Error();
+      const audit = await response.json();
+      if (request !== latest) return;
+      counts.replaceChildren(...Object.entries(labels).flatMap(([key, label]) => {
+        const term = document.createElement("dt");
+        const value = document.createElement("dd");
+        term.textContent = label;
+        value.textContent = audit.counts[key];
+        return [term, value];
+      }));
+      outstanding.replaceChildren(...audit.outstanding.map((entry) => {
+        const row = document.createElement("li");
+        const gaps = [
+          entry.gis === "proposed" ? "GIS suggestion awaiting confirmation" : entry.gis === "unlinked" && "No GIS link",
+          !entry.inventory && "Inventory unassigned",
+          !entry.section && "Roof section unassigned",
+        ].filter(Boolean);
+        const description = " at " + videoTime(entry.time_ms / 1000)
+          + " · outline #" + String(entry.number).padStart(2, "0") + " · " + gaps.join(" · ");
+        if (entry.index === null) {
+          row.textContent = "Frame unavailable in this timeline" + description;
+        } else {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.dataset.tone = "warning";
+          button.textContent = "Open Point " + (entry.index + 1) + description;
+          button.addEventListener("click", () => openEntry(entry, status, true));
+          row.append(button);
+        }
+        return row;
+      }));
+      const materialPending = audit.incomplete.filter((entry) => entry.material_review).length;
+      status.textContent = materialPending
+        ? "Material review pending on " + materialPending + " saved polygons. Use the Material review filter to navigate."
+        : audit.outstanding.length ? "" : "No outstanding annotations.";
+      status.dataset.tone = materialPending ? "warning" : audit.outstanding.length ? "neutral" : "success";
+    } catch {
+      if (request !== latest) return;
+      counts.replaceChildren();
+      outstanding.replaceChildren();
+      status.textContent = "Unable to load the audit. Close and reopen to retry.";
+      status.dataset.tone = "error";
+    }
+  }
+  panel.hidden = false;
+  panel.addEventListener("toggle", refresh);
+  const reconciliation = window.setupReconciliation?.(
+    (entry) => openEntry(entry, byId("reconciliation-status"), true), () => {
+    if (switchingFrame || loadingFrame || auditTarget || !workspace.canOpenAuditAnnotation()) return false;
+    return true;
+  }, () => {
+    refresh();
+    if (!switchingFrame && !loadingFrame && workspace.canOpenAuditAnnotation()) {
+      workspace.leave();
+      showFrame(selected, "timeline");
+    }
+    document.dispatchEvent(new Event("inventory-reconciled"));
+  }, () => sessionOperator.value);
+  byId("open-annotation-audit").addEventListener("click", () => { panel.open = true; });
+  byId("open-inventory-reconciliation").addEventListener("click", (event) => {
+    event.preventDefault();
+    panel.open = true;
+    reconciliation?.open(linkedId);
+  });
+  return refresh;
+}
+
 if (workspace && window.createInventoryPanel) {
   const lookup = new Map(buildings.map((entry) => [entry.object.id, entry]));
   const find = (id) => importedBuildings.get(id) ?? localBuildings.get(id) ?? lookup.get(id);
+  const idSearch = byId("gis-id-search");
+  idSearch.hidden = false;
+  idSearch.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const id = byId("gis-id-query").value.trim();
+    const matches = id && !find(id) ? [...lookup.values(), ...localBuildings.values(), ...importedBuildings.values()]
+      .filter(({object}) => object.feature_id != null && String(object.feature_id) === id) : [];
+    const entry = find(id) ?? (matches.length === 1 ? matches[0] : null);
+    byId("gis-id-status").textContent = entry ? "Selected " + entry.object.id : matches.length > 1
+      ? "More than one result. Enter the full GIS ID." : "GIS ID unavailable in this preview.";
+    if (!entry) return;
+    selectObject(entry);
+    if (entry.extent) fitExtent(entry.extent);
+  });
   function setFlags(incoming) {
     if (JSON.stringify(flags) === JSON.stringify(incoming)) return;
     flags = incoming;
     filterCache = null;
     selectedMapData(selectedBuilding?.object);
     workspace.mapGroups(flags);
+    refreshFrameAudit(selected);
     for (const [entry, shape] of objectElements) forgetShape(entry, shape);
     layerView = null;
   }
@@ -834,18 +1129,25 @@ if (workspace && window.createInventoryPanel) {
       // The persisted frame remains available if a layer refresh fails.
     }
   }
+  document.addEventListener("inventory-reconciled", () => { refreshFlags(); mappedRoofs?.refresh(); });
   mappedRoofs = window.createMappedRoofs?.(workspace, (ids) => {
     const available = ids.map(find).filter(Boolean);
     const entry = available.find((item) => objectElements.has(item)) ?? available[0];
     selectObject(entry ?? null);
     if (entry?.extent) fitExtent(entry.extent);
   }, select);
-  workspace.onPersist(() => { refreshFlags(); mappedRoofs?.refresh(); });
+  const refreshAudit = createAnnotationAudit();
+  workspace.onPersist(() => {
+    refreshFlags();
+    mappedRoofs?.refresh();
+    refreshAudit();
+    document.dispatchEvent(new Event("saved-annotation-changed"));
+  });
   workspace.mapGroups(flags);
   inventory = window.createInventoryPanel({
     imports: earth_objects,
     selectionDetails: (detail) => workspace.selectionDetails(detail),
-    flagsChanged: () => { refreshFlags(); mappedRoofs?.refresh(); },
+    flagsChanged: () => { refreshFlags(); mappedRoofs?.refresh(); refreshAudit(); },
     applyState: (state, fitImport = false) => {
       flagRequest++;
       setFlags(state.flags);
@@ -876,6 +1178,7 @@ if (workspace && window.createInventoryPanel) {
       layerView = null;
       updateLayers();
       mappedRoofs?.refresh();
+      refreshAudit();
     },
     select: (id) => selectObject(find(id) ?? null),
     chooseGeometry: (id, geometry) => {

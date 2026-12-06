@@ -19,7 +19,10 @@ window.createInventoryPanel = function ({imports, select, focus, refresh, highli
     applyState(state);
     recovery.reload();
   });
-  const message = (text) => { field("message").textContent = text; };
+  const message = (text, tone = "neutral") => {
+    field("message").textContent = text;
+    field("message").dataset.tone = tone;
+  };
   const request = async (payload) => {
     const response = await fetch("/inventory-associations", {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload),
@@ -58,7 +61,7 @@ window.createInventoryPanel = function ({imports, select, focus, refresh, highli
     if (anchor || !current?.details) return;
     anchor = current;
     target = null;
-    message("Choose a candidate below or select another source on the map.");
+    message("Choose a candidate below or select another source on the map.", "warning");
     refreshControls();
   }
 
@@ -113,11 +116,11 @@ window.createInventoryPanel = function ({imports, select, focus, refresh, highli
           select(id);
           focus(id);
         });
-        if (inventory_id) message("Inventory ID " + inventory_id);
+        if (inventory_id) message("Inventory ID " + inventory_id, "success");
       }
       refreshControls();
     } catch (error) {
-      if (version === sequence) message(error.message);
+      if (version === sequence) message(error.message, "error");
     }
   }
 
@@ -147,7 +150,7 @@ window.createInventoryPanel = function ({imports, select, focus, refresh, highli
   field("save").onclick = async () => {
     const operator = field("operator");
     if (!operator.value.trim()) {
-      message("Enter the operator name or identifier.");
+      message("Enter the operator name or identifier.", "warning");
       operator.focus();
       return;
     }
@@ -163,7 +166,7 @@ window.createInventoryPanel = function ({imports, select, focus, refresh, highli
       finish();
     } catch (error) {
       saving = false;
-      message(error.message);
+      message(error.message, "error");
       refreshControls();
     }
   };

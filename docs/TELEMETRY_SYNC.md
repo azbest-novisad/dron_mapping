@@ -5,9 +5,9 @@ its SRT sidecar, and an already decrypted UTF-8 Flight Record CSV.
 
 ```powershell
 python -m drone_mapping.telemetry_sync `
-  --video 'C:\private\clip.MP4' `
-  --srt 'C:\private\clip.srt' `
-  --flight-csv 'C:\private\flight.csv' `
+  --video 'path/to/recording.mp4' `
+  --srt 'path/to/recording.srt' `
+  --flight-csv 'path/to/flight.csv' `
   --output 'outputs/private/clip-sync'
 ```
 

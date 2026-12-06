@@ -3,7 +3,7 @@
 Iz korena projekta pokrenite sledeću PowerShell komandu. Potrebni su Python sa instaliranim projektom i FFmpeg na PATH-u. Zamenite putanje svojim lokalnim ulazima i otvorite adresu koju server ispiše, podrazumevano `http://127.0.0.1:8766/`.
 
 ```powershell
-.\.venv\Scripts\python.exe -m drone_mapping.camera_gis_preview --workspace --manifest "outputs\private\telemetry_manifest.json" --video "H:\AZBEST\flight.mp4" --objects "H:\AZBEST\buildings.geojson"
+.\.venv\Scripts\python.exe -m drone_mapping.camera_gis_preview --workspace --manifest "outputs\private\telemetry_manifest.json" --video "path/to/recording.mp4" --objects "path/to/buildings.geojson"
 ```
 
 Ime MP4 fajla mora da se podudara sa poljem `source_filename` ako je navedeno u manifestu. `--objects` se može ponoviti za više lokalnih slojeva. GeoJSON koristi WGS 84 ako CRS nije naveden. Za drugi CRS koristite `--objects-crs`. Ako pored manifesta postoji `sync_report.json`, server ga učitava automatski.
@@ -52,7 +52,7 @@ $operatorTestDirectory = Join-Path $env:TEMP ("azbest-operator-" + [guid]::NewGu
 New-Item -ItemType Directory -Path $operatorTestDirectory | Out-Null
 Push-Location $operatorTestDirectory
 try {
-  & $workspacePython -m drone_mapping.camera_gis_preview --workspace --manifest "C:\test\manifest.json" --video "C:\test\clip.mp4" --objects "C:\test\buildings.geojson"
+  & $workspacePython -m drone_mapping.camera_gis_preview --workspace --manifest "path/to/input.json" --video "path/to/recording.mp4" --objects "path/to/buildings.geojson"
 } finally {
   Pop-Location
 }
@@ -116,7 +116,7 @@ Migracija `gis_recovery_v1` dodaje tabele za batch-eve, njihove revizije i arhiv
 Kada browser prijavi problem sa dekodiranjem, napravite lokalnu kompatibilnu kopiju uz isti vremenski raspored i prosledite je preko `--preview-video`. `--video` i dalje bira original za izvlačenje kadrova i identitet postojećih anotacija.
 
 ```powershell
-ffmpeg -n -i "H:\AZBEST\DJI_0858 r potok.MP4" -map 0:v:0 -an -c:v libx264 -pix_fmt yuv420p -fps_mode passthrough -movflags +faststart "outputs\private\dji_preview.mp4"
+ffmpeg -n -i "path/to/recording.mp4" -map 0:v:0 -an -c:v libx264 -pix_fmt yuv420p -fps_mode passthrough -movflags +faststart "outputs\private\dji_preview.mp4"
 ```
 
 ## Lokalni ortofoto i GIS slojevi
@@ -129,11 +129,11 @@ Iz korena projekta instalirajte dodatak za raster. Ako promenljive `PROJ_LIB` il
 Remove-Item Env:PROJ_LIB, Env:PROJ_DATA -ErrorAction SilentlyContinue
 ```
 
-- **GeoTIFF** (`.tif` ili `.tiff`). Dovoljan je `--basemap "H:\AZBEST\ortofoto.tif"`. Potrebni su ugrađeni geografski ili projektovani CRS i afina transformacija koja povezuje piksele sa tim CRS-om. Za velike rastere koristite interno popločan GeoTIFF sa internim pregledima.
-- **PNG/JPEG sa world file-om.** Dodajte `--basemap "H:\AZBEST\ortofoto.png" --basemap-world-file "H:\AZBEST\ortofoto.pgw" --basemap-crs EPSG:32634`. World file ima šest redova sa decimalnom tačkom, redom A, D, B, E, C, F. C i F su koordinate centra gornjeg levog piksela. Navedite stvarni CRS, a ne CRS GeoJSON sloja po automatizmu.
-- **PNG/JPEG sa eksplicitnim granicama.** Za nezakrenut raster sa severom gore dodajte `--basemap "H:\AZBEST\ortofoto.png" --basemap-crs OGC:CRS84 --basemap-bounds WEST SOUTH EAST NORTH` i zamenite oznake stvarnim spoljnim granicama piksela u decimalnim stepenima. Prihvaćen je i `EPSG:4326` uz isti redosled koordinata.
+- **GeoTIFF** (`.tif` ili `.tiff`). Dovoljan je `--basemap "path/to/orthophoto.tif"`. Potrebni su ugrađeni geografski ili projektovani CRS i afina transformacija koja povezuje piksele sa tim CRS-om. Za velike rastere koristite interno popločan GeoTIFF sa internim pregledima.
+- **PNG/JPEG sa world file-om.** Dodajte `--basemap "path/to/orthophoto.png" --basemap-world-file "path/to/orthophoto.pgw" --basemap-crs EPSG:32634`. World file ima šest redova sa decimalnom tačkom, redom A, D, B, E, C, F. C i F su koordinate centra gornjeg levog piksela. Navedite stvarni CRS, a ne CRS GeoJSON sloja po automatizmu.
+- **PNG/JPEG sa eksplicitnim granicama.** Za nezakrenut raster sa severom gore dodajte `--basemap "path/to/orthophoto.png" --basemap-crs OGC:CRS84 --basemap-bounds WEST SOUTH EAST NORTH` i zamenite oznake stvarnim spoljnim granicama piksela u decimalnim stepenima. Prihvaćen je i `EPSG:4326` uz isti redosled koordinata.
 
-Podržane su 8-bitne slike u sivim tonovima, indeksiranoj paleti ili RGB/RGBA, sa geografskim obuhvatom bez prelaska antimeridijana. Server reprojektuje lokalnu sliku u WGS 84 i šalje samo tražene PNG pločice do 256 × 256 piksela. Nivo prikaza zavisi od zumiranja i izvorne rezolucije. Pregled radi na loopback adresi, bez mrežnih podloga. Izvorne rastere, GPS i OSM GeoJSON čuvajte u `H:\AZBEST` ili `outputs/private`.
+Podržane su 8-bitne slike u sivim tonovima, indeksiranoj paleti ili RGB/RGBA, sa geografskim obuhvatom bez prelaska antimeridijana. Server reprojektuje lokalnu sliku u WGS 84 i šalje samo tražene PNG pločice do 256 × 256 piksela. Nivo prikaza zavisi od zumiranja i izvorne rezolucije. Pregled radi na loopback adresi, bez mrežnih podloga. Izvorne rastere, GPS i OSM GeoJSON čuvajte u `path/to/private-inputs` ili `outputs/private`.
 
 U desnom panelu točkić zumira oko pokazivača, dugmad **+** i **−** oko centra, a prevlačenje pomera mapu. Najveće uvećanje prikazuje oko pola metra širine terena. **Fit all** obuhvata sve učitane podatke, **Fit flight** GPS tačke, a **Fit selected building** izabrani otisak. **Reset** vraća početni obuhvat i uključuje slojeve. Prekidači **Orthophoto**, **Buildings**, **Flight path** i **Camera direction** rade nezavisno. GPS oznake položaja ostaju vidljive kad se putanja sakrije. Bez ortofota mapa prikazuje dostupne vektorske slojeve.
 
@@ -150,9 +150,9 @@ Komanda za pilot sa primerima putanja. Prilagodite ih rasporedu svojih lokalnih 
 ```powershell
 .\.venv\Scripts\python.exe -m drone_mapping.camera_gis_preview --workspace `
   --manifest "outputs\private\rokov_potok_0858_1s\telemetry_manifest.json" `
-  --video "H:\AZBEST\DJI_0858 r potok.MP4" `
-  --objects "H:\AZBEST\rokov_potok_buildings.geojson" `
-  --basemap "H:\AZBEST\rokov_potok_ortofoto.tif"
+  --video "path/to/recording.mp4" `
+  --objects "path/to/buildings.geojson" `
+  --basemap "path/to/orthophoto.tif"
 ```
 
 Za proveru samog kadra pokrenite komandu sa `--workspace`, `--manifest` i `--video`. Poruke o nedostajućem rasteru i GeoJSON sloju tada su očekivane.

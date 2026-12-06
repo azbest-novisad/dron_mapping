@@ -8,6 +8,7 @@ window.createMappedRoofs = function (workspace, highlight, seek) {
   const guideSteps = [...document.querySelectorAll("#roof-guide-steps li")];
   let objects = [], objectId = "", sectionId = "", mapObject = "", annotation = {};
   let request = 0, changing = false;
+  let proposedSection = "";
   const short = (id) => id.replace(/^inventory:/, "").slice(0, 8);
   const counts = (entry) => entry.frame_count + " distinct frames · " + entry.flight_count + " assigned flights" +
     (entry.unassigned_recordings ? " · " + entry.unassigned_recordings + " recordings without flight ID" : "");
@@ -26,7 +27,8 @@ window.createMappedRoofs = function (workspace, highlight, seek) {
       new Option(item.label + " · " + short(item.id) + " · " + counts(item), item.id)));
     section.value = sectionId;
     const roof = selected?.sections.find(({id}) => id === sectionId);
-    field("source").textContent = mapObject ? "Selected source GIS ID " + mapObject : "Select a GIS building on the map.";
+    field("source").textContent = mapObject ? "Selected source GIS ID " + mapObject
+      : "Select a GIS building on the map. Without a GIS selection, Create new building opens the local geometry editor first.";
     field("summary").textContent = selected ? [
       "Canonical InventoryObject UUID " + selected.id, counts(selected), "Evidence: " + selected.evidence_status,
       selected.sources.length ? "GIS: " + selected.sources.map(({id, feature_id}) =>
@@ -71,25 +73,37 @@ window.createMappedRoofs = function (workspace, highlight, seek) {
     field("building").disabled = !ready || Boolean(mapObject && selected);
     field("unlink").disabled = !ready || !annotation.roof;
     field("hint").textContent = !annotation.ready ? "Save and select a roof outline first."
-      : !confirmed ? "Confirm the GIS link for this building in Roof annotations before adding roof evidence."
-        : sameFrame ? "The selected roof already has evidence from this frame."
-          : existing && !annotation.roof ? "Add to an existing roof if this outline shows the same roof. Create a section for a separate roof."
-            : "";
+      : !annotation.gisConfirmed ? "Confirm and save the GIS link before assigning roof evidence."
+        : !annotation.inventory ? "Assign the canonical inventory building before assigning roof evidence."
+          : !confirmed ? "Select the inventory building already assigned to this outline."
+            : sameFrame ? "The selected roof already has evidence from this frame."
+              : !annotation.roof && roof && sectionId === proposedSection
+                ? "Proposed roof section: " + roof.label + ". Verify it is the same physical roof before adding."
+              : existing && !annotation.roof ? "Add to an existing roof if this outline shows the same roof. Create a section for a separate roof."
+                : "";
 
-    const step = !annotation.frame ? 1 : !annotation.ready ? 2 : !confirmed ? 3
-      : annotation.roof?.object === selected.id ? 0 : roof || field("label").value.trim() ? 5 : 4;
+    const step = annotation.step ?? 1;
     guideSteps.forEach((item, index) => {
       if (step === index + 1) item.setAttribute("aria-current", "step");
       else item.removeAttribute("aria-current");
     });
-    document.getElementById("roof-guide-progress").textContent = step ? "Current step " + step
-      : "Roof linked. Pick another frame to add more evidence.";
+    document.getElementById("roof-guide-progress").textContent = "Current step " + step;
   }
 
   function choose(id, roof = "") {
     objectId = id;
     sectionId = roof;
     render();
+  }
+
+  function propose(preferred = "") {
+    const object = objects.find(({id}) => id === annotation.inventory);
+    if (!object) return false;
+    const eligible = object.sections.filter(({frames}) => !frames.some(({recording, time_ms}) =>
+      recording === annotation.recording && time_ms === annotation.time));
+    proposedSection = !annotation.roof && !preferred && eligible.length === 1 ? eligible[0].id : "";
+    choose(object.id, annotation.roof?.section || preferred || proposedSection);
+    return true;
   }
 
   async function refresh() {
@@ -102,7 +116,8 @@ window.createMappedRoofs = function (workspace, highlight, seek) {
       objects = incoming;
       const current = objects.find(({id}) => id === objectId);
       if (current) choose(objectId, current.sections.some(({id}) => id === sectionId) ? sectionId : "");
-      else fromMap(mapObject, "");
+      else if (!mapObject && !propose()) render();
+      else if (mapObject) fromMap(mapObject, "");
     } catch {
       if (version === request) field("status").textContent = "Could not load mapped roofs.";
     }
@@ -112,7 +127,9 @@ window.createMappedRoofs = function (workspace, highlight, seek) {
     const changed = mapObject !== source;
     mapObject = source;
     const item = objects.find(({id, sources}) => id === group || sources.some(({id}) => id === source));
-    if (item && item.id !== objectId) choose(item.id);
+    if (item && item.id !== objectId) {
+      if (item.id !== annotation.inventory || !propose()) choose(item.id);
+    }
     else if (changed && source && !item) choose("");
     else render();
   }
@@ -126,8 +143,8 @@ window.createMappedRoofs = function (workspace, highlight, seek) {
     }
     const question = !inventory ? "Unlink this annotation from its roof section?"
       : label ? "Create roof section " + label + " and link this annotation?"
-        : "Link this annotation to " + section + "?";
-    if (changing || !window.confirm(question)) return;
+        : annotation.roof ? "Change the roof link to " + section.selectedOptions[0].textContent + "?" : null;
+    if (changing || (question && !window.confirm(question))) return;
     changing = true;
     render();
     try {
@@ -135,6 +152,7 @@ window.createMappedRoofs = function (workspace, highlight, seek) {
       if (saved && label) field("label").value = "";
       field("status").textContent = saved ? "Roof link saved."
         : document.getElementById("annotation-status").textContent;
+      field("status").dataset.tone = saved ? "success" : "error";
       if (saved) {
         await refresh();
         if (annotation.roof) choose(annotation.roof.object, annotation.roof.section);
@@ -148,10 +166,11 @@ window.createMappedRoofs = function (workspace, highlight, seek) {
   search.addEventListener("input", render);
   field("label").addEventListener("input", render);
   object.addEventListener("change", () => {
+    proposedSection = "";
     choose(object.value);
     highlight(objects.find(({id}) => id === objectId)?.sources.map(({id}) => id) ?? []);
   });
-  section.addEventListener("change", () => choose(objectId, section.value));
+  section.addEventListener("change", () => { proposedSection = ""; choose(objectId, section.value); });
   field("link").addEventListener("click", () => save(objectId, sectionId, null));
   field("create").addEventListener("click", () => save(objectId, null, field("label").value.trim()));
   field("building").addEventListener("click", () => {
@@ -161,7 +180,11 @@ window.createMappedRoofs = function (workspace, highlight, seek) {
     if (!mapObject) target.click();
   });
   field("unlink").addEventListener("click", () => save(null, null, null));
-  workspace.onRoofSelection((selection) => { annotation = selection; render(); });
+  workspace.onRoofSelection((selection) => {
+    const changed = selection.annotation !== annotation.annotation || selection.inventory !== annotation.inventory;
+    annotation = selection;
+    if (!changed || !propose(objectId === selection.inventory ? sectionId : "")) render();
+  });
   panel.hidden = false;
   guide.hidden = false;
   refresh();

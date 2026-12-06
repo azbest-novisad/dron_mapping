@@ -16,7 +16,7 @@ from pyproj import Transformer
 from pyproj.exceptions import ProjError
 from shapely.geometry import Polygon, box
 from .inventory_sources import CandidateIndex, earth_objects, link_members, members, migrate, reference, visible_earth
-from . import frame_bookmarks, national_inventory as national, roof_identity
+from . import frame_bookmarks, national_inventory as national, reconciliation, roof_identity
 from . import gis_recovery as recovery
 
 
@@ -410,6 +410,72 @@ class AnnotationWorkspace(WorkspaceStorage):
             db.execute("BEGIN")
             return roof_identity.mapped(db, recovery.tombstones(db),
                                         {time: i for i, time in enumerate(self.times)}, self.recording_id)
+
+    def reconcile(self, payload=None):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE" if isinstance(payload, dict) and "token" in payload else "BEGIN")
+            try:
+                return reconciliation.request(self, db, payload)
+            except reconciliation.Conflict as exc:
+                raise RevisionConflict(str(exc)) from exc
+
+    def annotation_audit(self, index=None):
+        indices = {time: index for index, time in enumerate(self.times)}
+        counts = dict.fromkeys(("total", "confirmed", "proposed", "unlinked",
+                                "inventory_assigned", "section_assigned"), 0)
+        outstanding, observations, incomplete = [], [], []
+        frames, buildings, sections = set(), set(), set()
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN")
+            hidden = recovery.tombstones(db)
+            groups = members(db)
+            if index is None:
+                saved_frames = ((time, json.loads(raw)) for time, raw in db.execute(
+                    "SELECT time_ms, records FROM frames WHERE recording_id=? ORDER BY time_ms",
+                    (self.recording_id,)))
+            else:
+                _, records = self.frame(db, index)
+                saved_frames = [(self.times[index], records)]
+            for time, records in saved_frames:
+                identities = roof_identity.frame_identities(db, self.recording_id, time)
+                for number, record in enumerate(records, 1):
+                    source = record.get("gis_object_id")
+                    status = record.get("link_status")
+                    gis = status if source and status in ("confirmed", "proposed") else "unlinked"
+                    identity = identities.get(record["id"], {})
+                    owner = groups.get(source) if gis == "confirmed" and source not in hidden else None
+                    inventory = identity.get("object") or (national.root(db, owner) if owner else None)
+                    section = identity.get("section")
+                    counts["total"] += 1
+                    counts[gis] += 1
+                    counts["inventory_assigned"] += bool(inventory)
+                    counts["section_assigned"] += bool(section)
+                    frames.add(time)
+                    if inventory:
+                        buildings.add(inventory)
+                    if section:
+                        sections.add(section)
+                    observation = {"index": indices.get(time), "time_ms": time, "number": number,
+                                   "annotation": record["id"], "gis": gis,
+                                   "inventory": bool(inventory), "section": bool(section)}
+                    if index is not None:
+                        observations.append(observation)
+                    mapping_incomplete = gis != "confirmed" or not inventory or not section
+                    if mapping_incomplete:
+                        outstanding.append(observation)
+                    if index is None:
+                        material_review = record.get("material") == "unknown" or record.get("review_status") != "approved"
+                        if mapping_incomplete or material_review:
+                            incomplete.append({**observation, "material_review": material_review})
+        counts.update(inventory_unassigned=counts["total"] - counts["inventory_assigned"],
+                      section_unassigned=counts["total"] - counts["section_assigned"],
+                      distinct_frames=len(frames), distinct_buildings=len(buildings), distinct_sections=len(sections))
+        result = {"counts": counts, "outstanding": outstanding}
+        if index is not None:
+            result.update(index=index, timepoints=len(self.times), observations=observations)
+        else:
+            result["incomplete"] = incomplete
+        return result
 
     def save(self, index, payload):
         fields = {"revision", "annotations"}

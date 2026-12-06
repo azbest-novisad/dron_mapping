@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -15,23 +15,26 @@
       <input id="panel-width" type="range" min="50" max="70" value="60">
     </label>
   </header>
-  <p id="operator-warning" class="operator-warning" role="status">Video and GPS synchronization is provisional. Verify the building before confirming a link.</p>
+  <p id="operator-warning" class="operator-warning" data-tone="warning" role="status">Video and GPS synchronization is provisional. Verify the building before confirming a link.</p>
   <details id="roof-guide" class="panel" hidden>
     <summary>Help / How to map roofs</summary>
     <ol id="roof-guide-steps">
-      <li><a href="#timeline">Select video frame</a>. Use the timeline or Previous / Next.</li>
-      <li><a href="#roof-new">Draw and save roof outline</a>. Pick New outline, mark at least three corners, check Material, and Save.</li>
-      <li><a href="#map-title">Select GIS building</a>. Pick an OSM, manual, or imported source and check its full ID. <a href="#roof-link-workflow">Confirm the GIS link</a> on the saved annotation.</li>
-      <li><a href="#mapped-section">Select existing roof or create a roof section</a> under the selected building. Check the listed sections and frame counts first.</li>
-      <li><a href="#mapped-link">Confirm link</a>. Enter the operator and save the roof link. For another frame, save a new outline and add it to the same section.</li>
+      <li><a href="#frame-title">Video frame and annotation</a>. Select the frame, then draw and save each outline separately.</li>
+      <li><a href="#map-title">GIS identification and link confirmation</a>. Check the source ID, confirm the GIS link, and save.</li>
+      <li><a href="#roof-link-workflow">Canonical inventory building</a>. Check the existing inventory assignment before creating a record.</li>
+      <li><a href="#mapped-roofs-title">Roof section assignment</a>. Verify which physical roof each outline shows before assigning it. Two outlines can share a GIS ID and show different roof sections.</li>
+      <li><a href="#annotation-audit">Recording audit</a>. Review saved annotations and reconcile confirmed GIS groups.</li>
     </ol>
+    <p class="note">GIS confirmation verifies the recorded location association. Review material and evidence assessments separately.</p>
+    <p class="note">Keyboard: Alt+Shift+Left or Right opens the previous or next video point. Shortcuts pause while you type or use a form control.</p>
     <p id="roof-guide-progress" role="status"></p>
   </details>
   <main>
     <section class="video-frame panel" aria-labelledby="frame-title">
       <div class="panel-heading">
-        <h2 id="frame-title">Video frame</h2>
+        <h2 id="frame-title">Step 1: Video frame and annotation</h2>
         <p id="seconds" aria-live="polite"></p>
+        <label id="session-operator-field" hidden>Session operator <input id="session-operator" maxlength="120" autocomplete="off" title="Reuse this identifier for operations in this tab"></label>
       </div>
       <p id="frame-status" class="note" aria-live="polite">Start the preview with --video to load frames.</p>
       <div id="frame-image"></div>
@@ -49,18 +52,9 @@
         <p id="playback-status" class="note" role="status"></p>
       </details>
       <div id="annotation-editor" hidden>
-        <div class="controls" aria-label="Photo view">
-          <button id="photo-pan" aria-pressed="false">Pan</button>
-          <button id="photo-fit">Fit photo</button>
-          <button id="photo-actual">1:1</button>
-          <button id="photo-reset">Reset view</button>
-          <button id="photo-rotate-left">Rotate left</button>
-          <button id="photo-rotate-right">Rotate right</button>
-          <button id="photo-rotate-reset">Reset rotation</button>
-          <output id="photo-rotation" aria-live="polite">270°</output>
-        </div>
         <div class="controls frame-steps" id="frame-steps" aria-label="Frame navigation">
-          <button id="previous">Previous</button><button id="next">Next</button>
+          <span class="workflow-help"><button id="previous" aria-keyshortcuts="Alt+Shift+ArrowLeft" aria-describedby="help-previous-frame">Previous</button><span id="help-previous-frame" class="workflow-tooltip" role="tooltip">Previous point (Alt+Shift+Left)</span></span>
+          <span class="workflow-help"><button id="next" aria-keyshortcuts="Alt+Shift+ArrowRight" aria-describedby="help-next-frame">Next</button><span id="help-next-frame" class="workflow-tooltip" role="tooltip">Next point (Alt+Shift+Right)</span></span>
         </div>
         <section class="timeline panel" aria-labelledby="timeline-title">
           <div class="timeline-header"><h2 id="timeline-title">Video timeline</h2><p id="position"></p></div>
@@ -68,39 +62,99 @@
           <input type="range" id="timeline" min="0" value="0" step="1">
           <div id="bookmark-timeline" aria-label="Marked frames"></div>
         </section>
-        <div class="annotation-surface">
-          <canvas id="annotation-canvas" aria-label="Video frame and roof outlines" aria-describedby="camera-compass-status"></canvas>
+        <div class="annotation-view">
+          <div class="photo-toolbar" role="group" aria-label="Photo view">
+            <span class="workflow-help"><button id="photo-pan" aria-pressed="false" aria-describedby="help-photo-pan">Pan</button><span id="help-photo-pan" class="workflow-tooltip" role="tooltip">Drag to move around the photo.</span></span>
+            <span class="workflow-help"><button id="photo-fit" aria-describedby="help-photo-fit">Fit photo</button><span id="help-photo-fit" class="workflow-tooltip" role="tooltip">Fit the entire photo in the display.</span></span>
+            <span class="workflow-help"><button id="photo-actual" aria-describedby="help-photo-actual">1:1</button><span id="help-photo-actual" class="workflow-tooltip" role="tooltip">Show the photo at its original scale.</span></span>
+            <span class="workflow-help"><button id="photo-reset" aria-describedby="help-photo-reset">Reset view</button><span id="help-photo-reset" class="workflow-tooltip" role="tooltip">Restore the initial photo view.</span></span>
+            <span class="workflow-help"><button id="photo-rotate-left" aria-describedby="help-photo-left">Rotate left</button><span id="help-photo-left" class="workflow-tooltip" role="tooltip">Rotate 90 degrees counterclockwise.</span></span>
+            <span class="workflow-help"><button id="photo-rotate-right" aria-describedby="help-photo-right">Rotate right</button><span id="help-photo-right" class="workflow-tooltip" role="tooltip">Rotate 90 degrees clockwise.</span></span>
+            <span class="workflow-help"><button id="photo-rotate-reset" aria-describedby="help-photo-rotation">Reset rotation</button><span id="help-photo-rotation" class="workflow-tooltip" role="tooltip">Restore the initial rotation.</span></span>
+            <output id="photo-rotation" aria-label="Photo rotation" aria-live="polite">270°</output>
+          </div>
+          <div class="annotation-surface">
+          <canvas id="annotation-canvas" tabindex="-1" aria-label="Video frame and roof outlines" aria-describedby="camera-compass-status"></canvas>
           <div id="camera-compass" class="compass" hidden title="Experimental projection from unverified DJI gimbal angles">
             <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path id="camera-north-arrow" d="M12 2 19 20 12 16 5 20Z"/></svg>
             <span id="camera-compass-status"></span>
           </div>
+          </div>
         </div>
-        <aside id="roof-legend" aria-label="Selected annotation" hidden>
-            <h3>Selected annotation</h3>
-            <p id="roof-legend-summary" aria-live="polite">No annotation selected</p>
-            <details id="roof-legend-details" hidden>
-              <summary>Full identifiers</summary><p id="roof-legend-ids"></p>
-              <button id="roof-copy-ids">Copy identifiers</button>
-            </details>
+        <div class="annotation-actions">
+          <div class="controls" aria-label="Outline editing">
+            <button id="roof-new">New outline</button>
+            <button id="roof-save">Save</button>
+            <button id="roof-cancel">Cancel outline</button>
+            <button id="roof-undo">Undo</button>
+            <button id="roof-redo">Redo</button>
+            <button id="roof-delete">Delete selected</button>
+          </div>
+          <aside id="roof-legend" class="panel" aria-label="Selected annotation" hidden>
+            <div class="controls">
+              <h3>Selected annotation</h3>
+              <span id="roof-legend-summary" aria-live="polite">No annotation selected</span>
+              <span class="workflow-help">
+                <a id="open-annotation-audit" href="#annotation-audit" aria-describedby="help-audit">Recording audit</a>
+                <span class="workflow-tooltip" id="help-audit" role="tooltip" lang="sr-Latn">Pregled sačuvanih kontura u ovom snimku. Otvara se tačan kadar i poligon koji još treba proveriti.</span>
+              </span>
+              <a id="open-inventory-reconciliation" href="#inventory-reconciliation" hidden>Reconcile this GIS group</a>
+            </div>
+            <div id="roof-states" class="controls" aria-live="polite" hidden>
+              <span id="roof-state-saved"></span>
+              <span id="roof-state-suggestion"></span>
+              <span id="roof-state-confirmed"></span>
+              <span id="roof-state-inventory"></span>
+              <span id="roof-state-section"></span>
+            </div>
+            <div class="controls" aria-label="GIS link actions">
+              <button id="roof-propose" disabled>Suggest selected GIS object</button>
+              <span class="workflow-help" tabindex="0" aria-describedby="help-confirm">
+                <button id="roof-confirm" aria-describedby="help-confirm" disabled>Confirm GIS link</button>
+                <span class="workflow-tooltip" id="help-confirm" role="tooltip" lang="sr-Latn">Potvrdite izabrani GIS izvor za ovu konturu, pa kliknite Save. Dodela dela krova je poseban korak.</span>
+              </span>
+              <button id="roof-unlink" disabled>Remove link</button>
+              <button id="roof-reload" disabled>Reload saved annotations</button>
+            </div>
+            <p id="roof-next-action" class="note" aria-live="polite"></p>
             <div class="controls">
               <button id="roof-edit" disabled>Edit polygon</button>
               <button id="roof-change" disabled>Change link</button>
+              <details id="roof-legend-details" hidden>
+                <summary>Full identifiers</summary><p id="roof-legend-ids"></p>
+                <button id="roof-copy-ids">Copy identifiers</button>
+              </details>
             </div>
-        </aside>
-        <div class="controls" aria-label="Outline editing">
-          <button id="roof-new">New outline</button>
-          <button id="roof-save">Save</button>
-          <button id="roof-cancel">Cancel outline</button>
-          <button id="roof-undo">Undo</button>
-          <button id="roof-redo">Redo</button>
-          <button id="roof-delete">Delete selected</button>
+            <p id="annotation-status" role="status"></p>
+          </aside>
         </div>
-        <p id="annotation-status" role="status"></p>
+        <details id="current-frame-audit" class="panel" open>
+          <summary>Current frame audit <span id="frame-audit-point"></span></summary>
+          <div class="controls" aria-label="Incomplete work navigation">
+            <label>Review <select id="incomplete-filter">
+              <option value="all">All incomplete work</option>
+              <option value="gis">GIS link incomplete</option>
+              <option value="assignment">Inventory or roof incomplete</option>
+              <option value="material">Material review pending</option>
+            </select></label>
+            <button id="next-incomplete-annotation" type="button" title="Open the next saved polygon with work matching the filter">Next incomplete annotation</button>
+            <button id="next-incomplete-frame" type="button" title="Open the next point with a saved polygon matching the filter">Next incomplete frame</button>
+          </div>
+          <p id="incomplete-status" role="status"></p>
+          <p class="note">Incomplete means a saved polygon has an unconfirmed GIS link, a missing assignment, or material that is unknown or awaiting approval. Empty points have no work to review here.</p>
+          <p id="frame-audit-status" role="status"></p>
+          <p id="frame-audit-unsaved" class="note" role="status" hidden>Unsaved editor changes are excluded from this audit.</p>
+          <dl id="frame-audit-counts"></dl>
+          <table id="frame-audit-table" aria-label="Saved polygons on this frame" hidden>
+            <thead><tr><th scope="col">Polygon</th><th scope="col">GIS link</th><th scope="col">Inventory</th><th scope="col">Roof section</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </details>
       </div>
     </section>
     <section class="map-panel" aria-labelledby="map-title">
       <div class="map-header">
-        <div><h2 id="map-title">GIS objects</h2><p id="map-status"></p></div>
+        <div class="workflow-stage stage-gis"><h2 id="map-title">Step 2: GIS identification and link confirmation</h2><p id="map-status"></p></div>
         <div class="controls" aria-label="Map controls">
           <button id="zoom-in" aria-label="Zoom in">+</button>
           <button id="zoom-out" aria-label="Zoom out">&minus;</button>
@@ -113,6 +167,11 @@
           <button id="map-reset">Reset</button>
         </div>
         <p id="map-orientation-status" class="note" role="status">North up</p>
+        <form id="gis-id-search" class="controls" hidden>
+          <label>GIS ID <input id="gis-id-query" type="search" required></label>
+          <button>Select GIS object</button>
+          <p id="gis-id-status" role="status"></p>
+        </form>
         <div class="controls" aria-label="Map layers">
           <label><input id="show-basemap" type="checkbox" disabled> Orthophoto</label>
           <label><input id="show-buildings" type="checkbox" checked> GIS objects</label>
@@ -217,10 +276,15 @@
             <p id="inventory-message" role="status"></p>
           </details>
         </section>
-        <div id="gis-editor" hidden>
+        <div id="gis-editor" class="workflow-stage stage-gis" hidden>
+          <h3>Local GIS geometry</h3>
+          <p class="note">Use this editor to draw or locate a map object. Inventory buildings and roof sections are assigned separately.</p>
           <div class="controls">
             <button id="gis-select">Select building</button>
-            <button id="gis-add">Add building</button>
+            <span class="workflow-help">
+              <button id="gis-add" aria-describedby="help-gis-add">Add building</button>
+              <span class="workflow-tooltip" id="help-gis-add" role="tooltip" lang="sr-Latn">Otvara crtač lokalne GIS geometrije. Inventarska zgrada i deo krova se dodeljuju zasebno.</span>
+            </span>
             <button id="gis-edit" disabled>Edit local building</button>
             <label>Local object <select id="gis-local"></select></label>
           </div>
@@ -233,7 +297,9 @@
             <label>Geometry status <select id="gis-quality">
               <option>approximate</option><option>orthophoto_traced</option><option>independently_verified</option>
             </select></label>
-            <label>Operator <input id="gis-operator" maxlength="120" required></label>
+            <label class="workflow-help">Operator <input id="gis-operator" maxlength="120" aria-describedby="help-gis-operator" required>
+              <span class="workflow-tooltip" id="help-gis-operator" role="tooltip" lang="sr-Latn">Unesite ime ili identifikator osobe koja evidentira GIS geometriju.</span>
+            </label>
             <label>Verification source <input id="gis-evidence" maxlength="500"></label>
             <div class="controls">
               <button id="gis-undo">Undo</button><button id="gis-redo">Redo</button>
@@ -262,48 +328,78 @@
             </select></label>
             <p class="note">Visual assessment cannot confirm asbestos.</p>
             <p id="roof-link"></p>
-            <section id="roof-link-workflow" aria-label="Link annotation to inventory" hidden>
-              <p id="roof-link-steps">Select a saved outline and a GIS source, then confirm the GIS link.</p>
+            <section id="roof-link-workflow" class="workflow-stage stage-inventory" aria-label="Link annotation to inventory" hidden>
+              <h3>Step 3: Canonical inventory building</h3>
+              <p id="roof-link-steps">Check the inventory ID for the selected GIS source. Use the existing building where it matches. Create an inventory record only after checking for a match.</p>
               <p id="roof-link-canonical" class="note" aria-live="polite"></p>
               <div class="controls">
-                <label>Operator <input id="roof-link-operator" maxlength="120"></label>
+                <label class="workflow-help">Operator <input id="roof-link-operator" maxlength="120" aria-describedby="help-inventory-operator">
+                  <span class="workflow-tooltip" id="help-inventory-operator" role="tooltip" lang="sr-Latn">Unesite ime ili identifikator osobe koja potvrđuje vezu sa inventarom.</span>
+                </label>
                 <button id="roof-link-object" disabled>Link annotation to object</button>
                 <button id="roof-unlink-object" disabled>Unlink</button>
                 <a href="#mapped-roofs">Roof mapping actions</a>
               </div>
             </section>
-            <details>
-              <summary>GIS-only link controls</summary>
-            <div class="controls">
-              <button id="roof-propose">Suggest selected GIS object</button>
-              <button id="roof-confirm">Confirm GIS link</button>
-              <button id="roof-unlink">Remove link</button>
-              <button id="roof-reload">Reload saved annotations</button>
-            </div>
-            </details>
           </fieldset>
     </section>
 
     <section id="mapped-roofs" class="panel" aria-labelledby="mapped-roofs-title" hidden>
-      <h2 id="mapped-roofs-title">Mapped roofs</h2>
-      <label>Search inventory <input id="mapped-search" type="search"></label>
-      <p id="mapped-source"></p>
-      <label>Canonical InventoryObject <select id="mapped-object"></select></label>
-      <p id="mapped-summary"></p>
-      <label>Roof section <select id="mapped-section"></select></label>
+      <div class="workflow-stage stage-inventory">
+        <h3>Inventory building lookup</h3>
+        <label>Search inventory <input id="mapped-search" type="search"></label>
+        <p id="mapped-source"></p>
+        <label class="workflow-help">Canonical inventory object <select id="mapped-object" aria-describedby="help-inventory"></select>
+          <span class="workflow-tooltip" id="help-inventory" role="tooltip" lang="sr-Latn">Jedinstveni inventarski zapis fizičke zgrade. Može povezivati više GIS izvora i sadržati više delova krova.</span>
+        </label>
+        <p id="mapped-summary"></p>
+        <span class="workflow-help" tabindex="0" aria-describedby="help-building">
+          <button id="mapped-building" type="button" aria-describedby="help-building">Create new building</button>
+          <span class="workflow-tooltip" id="help-building" role="tooltip" lang="sr-Latn">Vodi do potvrde novog inventarskog zapisa za izabrani GIS objekat. Ako GIS objekat nije izabran, prvo otvara GIS editor.</span>
+        </span>
+      </div>
+      <div class="workflow-stage stage-roof">
+      <h2 id="mapped-roofs-title">Step 4: Roof section assignment</h2>
+      <p class="note">Assign each outline after checking the physical roof. Matching GIS IDs do not establish a matching roof section.</p>
+      <label class="workflow-help">Roof section <select id="mapped-section" aria-describedby="help-section"></select>
+        <span class="workflow-tooltip" id="help-section" role="tooltip" lang="sr-Latn">Fizički deo krova na izabranoj zgradi. Isti GIS identifikator može obuhvatati više delova krova.</span>
+      </label>
       <p id="mapped-section-summary"></p>
-      <ul id="mapped-frames"></ul>
+      <details><summary>Observations on this building or roof</summary><ul id="mapped-frames"></ul></details>
       <p id="mapped-hint" aria-live="polite"></p>
       <div class="controls">
-        <label>Operator <input id="mapped-operator" maxlength="120"></label>
-        <button id="mapped-link">Link to existing roof</button>
+        <label class="workflow-help">Operator <input id="mapped-operator" maxlength="120" aria-describedby="help-roof-operator">
+          <span class="workflow-tooltip" id="help-roof-operator" role="tooltip" lang="sr-Latn">Unesite ime ili identifikator osobe koja potvrđuje dodelu dela krova.</span>
+        </label>
+        <span class="workflow-help" tabindex="0" aria-describedby="help-roof-link">
+          <button id="mapped-link" aria-describedby="help-roof-link">Link to existing roof</button>
+          <span class="workflow-tooltip" id="help-roof-link" role="tooltip" lang="sr-Latn">Povežite konturu sa postojećim delom samo ako prikazuje isti fizički deo krova.</span>
+        </span>
         <label>New section name <input id="mapped-label" maxlength="200"></label>
-        <button id="mapped-create">Add new roof section to selected building</button>
-        <button id="mapped-building" type="button">Create new building</button>
+        <span class="workflow-help" tabindex="0" aria-describedby="help-roof-create">
+          <button id="mapped-create" aria-describedby="help-roof-create">Add new roof section to selected building</button>
+          <span class="workflow-tooltip" id="help-roof-create" role="tooltip" lang="sr-Latn">Dodajte zaseban fizički deo krova postojećoj zgradi i povežite izabranu konturu.</span>
+        </span>
         <button id="mapped-unlink">Unlink roof evidence</button>
       </div>
       <p id="mapped-status" role="status"></p>
+      </div>
     </section>
+
+    <details id="annotation-audit" class="panel details" hidden>
+      <summary>Step 5: Recording audit</summary>
+      <p id="audit-status" role="status"></p>
+      <dl id="audit-counts"></dl>
+      <h3>Outstanding annotations</h3>
+      <ul id="audit-outstanding"></ul>
+      <details id="inventory-reconciliation" class="workflow-stage stage-inventory">
+        <summary>Reconcile confirmed GIS groups</summary>
+        <p>Review saved polygons before assigning them to a building and roof section.</p>
+        <button type="button" id="reconciliation-refresh">Load or refresh groups</button>
+        <p id="reconciliation-status" role="status"></p>
+        <div id="reconciliation-groups"></div>
+      </details>
+    </details>
 
     <details class="panel details">
       <summary>Technical details</summary>

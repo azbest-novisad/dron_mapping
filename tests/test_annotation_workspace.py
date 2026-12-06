@@ -105,6 +105,71 @@ def test_guided_roof_demo_uses_temporary_workspace(monkeypatch, tmp_path):
     (workspace,) = workspaces
     assert not workspace.parent.exists()
     assert not (tmp_path / "outputs").exists()
+def test_annotation_audit_counts_saved_polygons_per_recording(workspace_inputs, tmp_path):
+    preview, video = workspace_inputs
+    directory = tmp_path / "audit"
+    workspace = gis.AnnotationWorkspace(directory, video, preview)
+    model = Inventory(workspace)
+    osm = preview["objects"][0]
+    building = model.create("building", "Tester", "Synthetic building")
+    source = model.source("osm", osm["feature_id"], osm, "Tester", "Synthetic footprint", identifier=osm["id"])
+    model.attach(building, source, "Tester", "Synthetic assignment")
+    section = model.section(building, "Main roof", "Tester", "Synthetic section")
+
+    def polygon(key, status="unlinked"):
+        return dict(id=key * 32, polygon=[[5, 5], [100, 5], [30, 40]], material="unknown",
+                    review_status="draft", gis_object_id=osm["id"] if status != "unlinked" else None,
+                    link_status=status)
+
+    for index, key, other in [(0, "a", polygon("c", "proposed")), (1, "b", polygon("d"))]:
+        workspace.dimensions[index] = (1440, 64)
+        annotations = [polygon(key, "confirmed"), other]
+        workspace.save(index, {"revision": 0, "annotations": annotations})
+        workspace.save(index, {"revision": 1, "annotations": annotations, "roof_action": {
+            "annotation": key * 32, "inventory": building, "section": section, "label": None, "operator": "Tester",
+        }})
+    second_video = tmp_path / "other.mp4"
+    second_video.write_bytes(video.read_bytes() + b"other recording")
+    other = gis.AnnotationWorkspace(directory, second_video, preview)
+    other.dimensions[0] = (1440, 64)
+    other.save(0, {"revision": 0, "annotations": [polygon("e", "confirmed")]})
+    before = [workspace.load(index) for index in range(2)]
+    with running(preview, video, directory) as (request, _):
+        status, result = request("/annotation-audit")
+        assert status == 200
+        assert result["counts"] == {
+            "total": 4, "confirmed": 2, "proposed": 1, "unlinked": 1,
+            "inventory_assigned": 2, "inventory_unassigned": 2, "section_assigned": 2, "section_unassigned": 2,
+            "distinct_frames": 2, "distinct_buildings": 1, "distinct_sections": 1,
+        }
+        assert result["outstanding"] == [
+            {"index": 0, "time_ms": 1000, "number": 2, "annotation": "c" * 32,
+             "gis": "proposed", "inventory": False, "section": False},
+            {"index": 1, "time_ms": 2000, "number": 2, "annotation": "d" * 32,
+             "gis": "unlinked", "inventory": False, "section": False},
+        ]
+        assert [entry["annotation"] for entry in result["incomplete"]] == [key * 32 for key in "acbd"]
+        assert all(entry["material_review"] for entry in result["incomplete"])
+        status, current = request("/annotation-audit/0")
+        assert status == 200 and (current["index"], current["timepoints"]) == (0, 2)
+        assert current["counts"] == {
+            "total": 2, "confirmed": 1, "proposed": 1, "unlinked": 0,
+            "inventory_assigned": 1, "inventory_unassigned": 1, "section_assigned": 1,
+            "section_unassigned": 1, "distinct_frames": 1, "distinct_buildings": 1, "distinct_sections": 1,
+        }
+        assert current["observations"] == [
+            {"index": 0, "time_ms": 1000, "number": 1, "annotation": "a" * 32,
+             "gis": "confirmed", "inventory": True, "section": True},
+            result["outstanding"][0],
+        ]
+        assert request("/annotation-audit/1")[1]["counts"]["unlinked"] == 1
+        assert request("/annotation-audit/2")[0] == 404
+    assert [workspace.load(index) for index in range(2)] == before
+    assert other.annotation_audit()["outstanding"][0]["annotation"] == "e" * 32
+    assert other.annotation_audit(1)["observations"] == []
+    assert other.annotation_audit(1)["counts"]["total"] == 0
+
+
 def test_multiframe_roof_identity_and_migration(workspace_inputs, tmp_path):
     preview, video = workspace_inputs
     directory = tmp_path / "multiframe"
@@ -699,10 +764,124 @@ def test_operator_layout_in_chromium(workspace_inputs, tmp_path):
         rows = db.execute("SELECT time_ms, records FROM frames ORDER BY time_ms").fetchall()
     assert [time_ms for time_ms, _ in rows] == [1000, 2000]
     first, second = [json.loads(records) for _, records in rows]
-    assert len(first) == 1 and len(second) == 2
+    assert len(first) == 1 and len(second) == 3
     for actual, expected in zip(first[0]["polygon"], [[510, 12], [550, 10], [550, 40]], strict=True):
         assert actual == pytest.approx(expected, abs=3)
     assert first[0]["link_status"] == "confirmed"
     assert second[0]["review_status"] == "needs_changes"
     for actual, expected in zip(second[0]["polygon"], [[500, 10], [600, 10], [600, 50]], strict=True):
         assert actual == pytest.approx(expected, abs=4)
+
+
+@pytest.fixture
+def reconciliation_inputs(workspace_inputs, tmp_path):
+    from drone_mapping.annotation_workspace import AnnotationWorkspace
+
+    preview, video = workspace_inputs
+    preview["points"].append({**preview["points"][-1], "seconds": 2.5})
+    directory = tmp_path / "reconciliation"
+    workspace = AnnotationWorkspace(directory, video, preview)
+    source = preview["objects"][0]["id"]
+
+    def seed(target, counts, *, first=1, proposed=False):
+        assignments = {}
+        with closing(target.connect()) as db, db:
+            for index, (time, count) in enumerate(zip(target.times, counts)):
+                records = []
+                for offset in range(count):
+                    key = f"{first + 10 * index + offset:032x}"
+                    records.append({"id": key, "gis_object_id": source, "link_status": "confirmed",
+                                    "material": "unknown"})
+                    assignments[key] = {"label": "Roof 1"}
+                if proposed and index == 0:
+                    records.append({"id": "f" * 32, "gis_object_id": source, "link_status": "proposed"})
+                db.execute("INSERT INTO frames VALUES (?, ?, 1, ?)",
+                           (target.recording_id, time, json.dumps(records)))
+        return dict(source=source, kind="auxiliary", operator="Synthetic reviewer", assignments=assignments)
+
+    return workspace, preview, video, directory, seed
+
+
+def test_reconciliation_preview_commit_retry_and_second_recording(reconciliation_inputs, tmp_path):
+    from drone_mapping.annotation_workspace import AnnotationWorkspace
+
+    workspace, preview, video, directory, seed = reconciliation_inputs
+    payload = seed(workspace, [1, 1, 1], proposed=True)
+    route = "/inventory-reconciliation"
+    with running(preview, video, directory) as (request, _):
+        status, data = request(route)
+        assert status == 200
+        group, = data["groups"]
+        assert (group["distinct_frames"], group["maximum"], group["kind"]) == (3, 1, "auxiliary")
+        assert len(group["observations"]) == 3
+        status, reviewed = request(route, payload)
+        assert status == 200 and reviewed["inventory"] is None
+        assert request(route)[1]["groups"] == data["groups"]
+        confirmation = dict(payload, token=reviewed["token"])
+        status, result = request(route, confirmation)
+        assert status == 200 and result["assigned"] == 3
+        assert request(route, confirmation) == (200, result)
+        counts = request("/annotation-audit")[1]["counts"]
+        assert (counts["total"], counts["confirmed"], counts["proposed"], counts["distinct_frames"],
+                counts["distinct_buildings"], counts["distinct_sections"], counts["section_assigned"]) == (4, 3, 1, 3, 1, 1, 3)
+
+    second_video = tmp_path / "second-reconciliation.mp4"
+    second_video.write_bytes(video.read_bytes() + b"second recording")
+    second = AnnotationWorkspace(directory, second_video, preview)
+    payload = seed(second, [1], first=100)
+    group, = second.reconcile()["groups"]
+    assert group["inventory"] == result["inventory"]
+    section, = group["sections"]
+    payload["assignments"] = {key: {"section": section["id"]} for key in payload["assignments"]}
+    reviewed = second.reconcile(payload)
+    assert second.reconcile(dict(payload, token=reviewed["token"]))["inventory"] == result["inventory"]
+    with closing(workspace.connect()) as db:
+        assert db.execute("SELECT count(*) FROM inventory_objects").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM inventory_roof_sections").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM roof_frame_links_v1").fetchone() == (4,)
+        assert db.execute("SELECT count(*) FROM inventory_audit WHERE entity='inventory_reconciliation'").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("counts", [(4, 0), (1, 1)])
+def test_reconciliation_classification_conflicts_and_rollback(reconciliation_inputs, monkeypatch, counts):
+    from drone_mapping.annotation_workspace import RevisionConflict
+    from drone_mapping import roof_identity
+
+    workspace, _, _, _, seed = reconciliation_inputs
+    payload = seed(workspace, counts)
+    group, = workspace.reconcile()["groups"]
+    assert group["maximum"] == max(counts)
+    if max(counts) > 1:
+        with pytest.raises(RevisionConflict, match="same frame"):
+            workspace.reconcile(payload)
+    payload["assignments"] = {key: {"label": f"Roof {i}"}
+                              for i, key in enumerate(payload["assignments"], 1)}
+    confirmation = dict(payload, token=workspace.reconcile(payload)["token"])
+    with closing(workspace.connect()) as db, db:
+        db.execute("UPDATE frames SET revision=2 WHERE recording_id=?", (workspace.recording_id,))
+    with pytest.raises(RevisionConflict, match="group changed"):
+        workspace.reconcile(confirmation)
+
+    original = roof_identity.apply
+
+    def fail_after_write(*args):
+        original(*args)
+        raise ValueError("injected write failure")
+
+    confirmation["token"] = workspace.reconcile(payload)["token"]
+    with monkeypatch.context() as patch:
+        patch.setattr(roof_identity, "apply", fail_after_write)
+        with pytest.raises(ValueError, match="injected"):
+            workspace.reconcile(confirmation)
+    with closing(workspace.connect()) as db:
+        for table in ("inventory_objects", "inventory_roof_sections", "roof_frame_links_v1",
+                      "inventory_audit", "inventory_members"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+
+    result = workspace.reconcile(confirmation)
+    assert result["assigned"] == sum(counts)
+    group, = workspace.reconcile()["groups"]
+    assert len(group["sections"]) == sum(counts)
+    row = group["observations"][0]
+    with pytest.raises(RevisionConflict, match="different roof"):
+        workspace.reconcile(dict(payload, assignments={row["annotation"]: {"label": "Different roof"}}))
