@@ -119,6 +119,8 @@ def migrate(db):
     for table, kind in (("gis_object_revisions", "manual"), ("earth_object_revisions", "google_earth")):
         for identifier, revision, payload in db.execute(f"SELECT id, revision, record FROM {table} ORDER BY id, revision"):
             data = json.loads(payload)
+            if data.get("revision_kind") == "working_edit":
+                continue
             register_source(db, identifier, kind, data.get("source_feature_id"),
                             {"native_id": identifier, "native_revision": revision}, "migration", "Index native revision")
     db.execute("CREATE TABLE national_inventory_v1 (installed_at TEXT NOT NULL)")
@@ -137,8 +139,11 @@ def register_gis_source(db, item, actor, reason):
     external = item.get("source_feature_id", item.get("feature_id"))
     payload = item
     if kind != "osm":
-        table = "gis_object_revisions" if kind == "manual" else "earth_object_revisions"
-        revision = db.execute(f"SELECT MAX(revision) FROM {table} WHERE id=?", (key,)).fetchone()[0]
+        if kind == "google_earth":
+            revision = db.execute("""SELECT MAX(revision) FROM earth_object_revisions WHERE id=?
+                AND json_extract(record, '$.revision_kind') IS NOT 'working_edit'""", (key,)).fetchone()[0]
+        else:
+            revision = db.execute("SELECT MAX(revision) FROM gis_object_revisions WHERE id=?", (key,)).fetchone()[0]
         if revision is None:
             raise ValueError("Unknown native GIS source")
         payload = {"native_id": key, "native_revision": revision}

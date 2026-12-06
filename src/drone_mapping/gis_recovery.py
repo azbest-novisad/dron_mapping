@@ -55,7 +55,7 @@ def history(db):
     """)]
 
 
-def video_links(db):
+def video_links(db, *, confirmed_only=False):
     result = {}
     for recording, time, raw in db.execute("""
         SELECT f.recording_id, f.time_ms, a.value FROM frames f
@@ -63,6 +63,8 @@ def video_links(db):
         WHERE a.type='object'
     """):
         row = json.loads(raw)
+        if confirmed_only and row.get("link_status") != "confirmed":
+            continue
         for key in {"gis_object_id", "gis_geometry_id"}:
             if isinstance(row.get(key), str):
                 result.setdefault(row[key], []).append({
@@ -72,15 +74,23 @@ def video_links(db):
 
 
 def map_flags(db):
-    links = video_links(db)
-    groups = dict(db.execute("SELECT object_id, inventory_id FROM inventory_members"))
-    linked_groups = {groups[key] for key in links.keys() & groups.keys()}
+    links = video_links(db, confirmed_only=True)
+    groups = {source: national.root(db, owner) for source, owner in db.execute(
+        "SELECT object_id, inventory_id FROM inventory_members")}
+    frames = {}
+    for source, rows in links.items():
+        frames.setdefault(groups.get(source, source), set()).update(
+            (row["recording"], row["time_ms"]) for row in rows)
+    for owner, recording, time in db.execute("""SELECT s.inventory_id, l.recording_id, l.time_ms
+        FROM roof_frame_links_v1 l JOIN inventory_roof_sections s ON s.id=l.section_id"""):
+        frames.setdefault(national.root(db, owner), set()).add((recording, time))
     verified = {national.root(db, row[0]) for row in db.execute("""
         SELECT DISTINCT e.inventory_id FROM inventory_evidence e JOIN inventory_evidence_versions v ON v.evidence_id=e.id
         WHERE v.review_status='accepted' AND v.revision=(
             SELECT MAX(revision) FROM inventory_evidence_versions WHERE evidence_id=e.id)
     """)}
-    return {key: {"inventory_id": groups.get(key), "video_linked": key in links or groups.get(key) in linked_groups,
+    return {key: {"inventory_id": groups.get(key), "video_linked": bool(frames.get(groups.get(key, key))),
+                  "frame_count": len(frames.get(groups.get(key, key), ())),
                   "verified": groups.get(key) in verified} for key in links.keys() | groups.keys()}
 
 
@@ -96,7 +106,8 @@ def source_info(db, identifier):
     if not row:
         raise ValueError("Unknown GIS record")
     data = json.loads(row[1])
-    return {"id": identifier, "revision": row[0], "label": data.get("label") or data.get("source_name") or identifier,
+    return {"id": identifier, "revision": row[0],
+            "label": data.get("working_edits", {}).get("label") or data.get("label") or data.get("source_name") or identifier,
             "source": data.get("source_file") or data.get("source", "Manual GIS")}
 
 
@@ -121,6 +132,11 @@ def impact(db, identifier, links, *, revision=None, introduced=True, own_batch=N
             blockers.append("Other active sources share this inventory object. Resolve the association in inventory first.")
         if evidence:
             blockers.append("The inventory object has evidence. Use a separate reviewed source revision.")
+        if any(national.root(db, owner) == inventory for (owner,) in db.execute("""
+            SELECT DISTINCT s.inventory_id FROM roof_frame_links_v1 f
+            JOIN inventory_roof_sections s ON s.id=f.section_id
+        """)):
+            blockers.append("The inventory object has linked roof-section frames.")
     if revision is not None and (not introduced or data["revision"] != revision):
         blockers.append("This batch updated a source or a newer revision exists. Review a separate correction.")
     if deleted and (own_batch is None or deleted[0] != own_batch):

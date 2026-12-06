@@ -95,6 +95,8 @@ async function test() {
   await tick();
   assert.equal(database.revision, 1);
   assert.deepEqual(database.annotations[0].polygon, [[10, 10], [30, 10], [30, 30]]);
+  assert.equal(database.annotations[0].material, "visually_suspected_fibre_cement");
+  assert.equal(get("roof-link").textContent, "No GIS link");
   click("photo-actual");
   click("photo-rotate-right");
   click("photo-pan");
@@ -110,6 +112,7 @@ async function test() {
   click("roof-undo");
   click("roof-redo");
   editor.chooseObject({id: "building", label: "Building"});
+  assert.match(get("roof-link").textContent, /Selected GIS object \(not yet linked\).*Building/);
   click("roof-propose");
   frameNeeded = true;
   click("roof-save");
@@ -119,7 +122,7 @@ async function test() {
   assert.equal(editor.leave(), true);
   editor.open(0, {naturalWidth: 400, naturalHeight: 200});
   await tick();
-  assert.match(get("roof-link").textContent, /Proposed Building/);
+  assert.equal(get("roof-link").textContent, "Suggested candidate (not confirmed) · Building · building");
   click("roof-delete");
   failSave = true;
   assert.equal(await editor.leave(), false);

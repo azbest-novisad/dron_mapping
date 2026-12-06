@@ -16,6 +16,17 @@
     </label>
   </header>
   <p id="operator-warning" class="operator-warning" role="status">Video and GPS synchronization is provisional. Verify the building before confirming a link.</p>
+  <details id="roof-guide" class="panel" hidden>
+    <summary>Help / How to map roofs</summary>
+    <ol id="roof-guide-steps">
+      <li><a href="#timeline">Select video frame</a>. Use the timeline or Previous / Next.</li>
+      <li><a href="#roof-new">Draw and save roof outline</a>. Pick New outline, mark at least three corners, check Material, and Save.</li>
+      <li><a href="#map-title">Select GIS building</a>. Pick an OSM, manual, or imported source and check its full ID. <a href="#roof-link-workflow">Confirm the GIS link</a> on the saved annotation.</li>
+      <li><a href="#mapped-section">Select existing roof or create a roof section</a> under the selected building. Check the listed sections and frame counts first.</li>
+      <li><a href="#mapped-link">Confirm link</a>. Enter the operator and save the roof link. For another frame, save a new outline and add it to the same section.</li>
+    </ol>
+    <p id="roof-guide-progress" role="status"></p>
+  </details>
   <main>
     <section class="video-frame panel" aria-labelledby="frame-title">
       <div class="panel-heading">
@@ -27,6 +38,14 @@
       <details id="playback-panel" hidden>
         <summary>Play or seek video</summary>
         <video id="video-player" controls preload="metadata" playsinline></video>
+        <div id="bookmark-controls" class="controls" hidden>
+          <label>Creator <input id="bookmark-creator" maxlength="120"></label>
+          <label>Reason <input id="bookmark-reason" maxlength="200"></label>
+          <label>Note <input id="bookmark-note" maxlength="1000"></label>
+          <button id="bookmark-mark" disabled>Mark frame</button>
+          <button id="bookmark-undo" disabled>Undo deletion</button>
+        </div>
+        <p id="bookmark-status" role="status"></p>
         <p id="playback-status" class="note" role="status"></p>
       </details>
       <div id="annotation-editor" hidden>
@@ -43,7 +62,31 @@
         <div class="controls frame-steps" id="frame-steps" aria-label="Frame navigation">
           <button id="previous">Previous</button><button id="next">Next</button>
         </div>
-        <canvas id="annotation-canvas" aria-label="Video frame and roof outlines"></canvas>
+        <section class="timeline panel" aria-labelledby="timeline-title">
+          <div class="timeline-header"><h2 id="timeline-title">Video timeline</h2><p id="position"></p></div>
+          <label for="timeline">Select a time point</label>
+          <input type="range" id="timeline" min="0" value="0" step="1">
+          <div id="bookmark-timeline" aria-label="Marked frames"></div>
+        </section>
+        <div class="annotation-surface">
+          <canvas id="annotation-canvas" aria-label="Video frame and roof outlines" aria-describedby="camera-compass-status"></canvas>
+          <div id="camera-compass" class="compass" hidden title="Experimental projection from unverified DJI gimbal angles">
+            <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path id="camera-north-arrow" d="M12 2 19 20 12 16 5 20Z"/></svg>
+            <span id="camera-compass-status"></span>
+          </div>
+        </div>
+        <aside id="roof-legend" aria-label="Selected annotation" hidden>
+            <h3>Selected annotation</h3>
+            <p id="roof-legend-summary" aria-live="polite">No annotation selected</p>
+            <details id="roof-legend-details" hidden>
+              <summary>Full identifiers</summary><p id="roof-legend-ids"></p>
+              <button id="roof-copy-ids">Copy identifiers</button>
+            </details>
+            <div class="controls">
+              <button id="roof-edit" disabled>Edit polygon</button>
+              <button id="roof-change" disabled>Change link</button>
+            </div>
+        </aside>
         <div class="controls" aria-label="Outline editing">
           <button id="roof-new">New outline</button>
           <button id="roof-save">Save</button>
@@ -61,12 +104,15 @@
         <div class="controls" aria-label="Map controls">
           <button id="zoom-in" aria-label="Zoom in">+</button>
           <button id="zoom-out" aria-label="Zoom out">&minus;</button>
+          <button id="align-camera" disabled>Align to camera</button>
+          <button id="north-up" aria-pressed="true">North up</button>
           <button id="fit">Fit all</button>
           <button id="fit-flight">Fit flight</button>
           <button id="fit-gis">Fit GIS objects</button>
           <button id="fit-building">Fit selected</button>
           <button id="map-reset">Reset</button>
         </div>
+        <p id="map-orientation-status" class="note" role="status">North up</p>
         <div class="controls" aria-label="Map layers">
           <label><input id="show-basemap" type="checkbox" disabled> Orthophoto</label>
           <label><input id="show-buildings" type="checkbox" checked> GIS objects</label>
@@ -76,20 +122,24 @@
       </div>
       <div class="map-surface">
         <svg id="map" aria-label="Flight path, time points and buildings" viewBox="0 0 1000 650">
-          <g id="basemap"></g>
-          <g id="objects"></g>
-          <g id="gis-badges" aria-hidden="true"></g>
-          <g id="route"></g>
-          <g id="markers"></g>
-          <path id="heading" d="M0 -28 L8 -11 L0 -15 L-8 -11 Z" hidden></path>
-          <path id="camera-direction" d="M0 -44 L7 -32 L0 -36 L-7 -32 Z" hidden></path>
-          <g id="gis-draft"></g>
+          <g id="map-world">
+            <g id="basemap"></g>
+            <g id="objects"></g>
+            <g id="gis-badges" aria-hidden="true"></g>
+            <g id="route"></g>
+            <g id="markers"></g>
+            <path id="heading" d="M0 -28 L8 -11 L0 -15 L-8 -11 Z" hidden></path>
+            <path id="camera-direction" d="M0 -44 L7 -32 L0 -36 L-7 -32 Z" hidden></path>
+            <g id="gis-draft"></g>
+          </g>
         </svg>
-        <span class="north" aria-label="North is up">&#8593; N</span>
+        <span class="north compass" aria-label="Geographic north">
+          <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path id="map-north-arrow" d="M12 2 19 20 12 16 5 20Z"/></svg> N
+        </span>
         <p id="map-empty" hidden>No valid GPS positions or building outlines.</p>
       </div>
       <div class="map-footer"><span><i class="point-key"></i> Time point</span><span><i class="yaw-key"></i> Aircraft yaw</span><span><i class="camera-key"></i> Experimental camera heading</span></div>
-      <p class="map-footer note">Solid outline: OSM · Dashed: manual · Dash-dot or marker: Google Earth · V: video-linked · E: verified evidence</p>
+      <p class="map-footer note">Number = distinct video frames · E = verified evidence · M = manual GIS · GE = Google Earth</p>
       <div class="object-details">
         <p id="layer-counts" class="note" role="status"></p>
         <p id="layer-errors" class="operator-warning" role="status"></p>
@@ -99,6 +149,7 @@
         <p id="object-id" class="note"></p>
         <p id="object-source-id" class="note" hidden></p>
         <p id="object-inventory" class="note"></p>
+        <p id="object-roof-details" hidden><a href="#mapped-roofs">Roof sections and linked annotations</a></p>
         <section id="inventory-sources" hidden aria-label="Inventory sources">
           <div class="controls">
             <label><input id="inventory-osm" type="checkbox" checked> OSM reference</label>
@@ -107,7 +158,22 @@
             <label><input id="inventory-video" type="checkbox" checked> Video-linked</label>
             <label><input id="inventory-verified" type="checkbox" checked> Verified evidence</label>
             <label>Google Earth record <select id="inventory-record"></select></label>
+            <label>Find by GIS ID <input id="inventory-find-id" type="search"></label>
           </div>
+          <details id="earth-edit" hidden>
+            <summary>Edit selected Google Earth record</summary>
+            <div class="controls">
+              <label>Display name <input id="earth-edit-name" maxlength="200"></label>
+              <label>Working description <textarea id="earth-edit-description" maxlength="2000"></textarea></label>
+              <div id="earth-edit-point" hidden>
+                <label>Longitude <input id="earth-edit-longitude" type="number" step="any" min="-180" max="180"></label>
+                <label>Latitude <input id="earth-edit-latitude" type="number" step="any" min="-90" max="90"></label>
+              </div>
+              <label>Operator <input id="earth-edit-operator" maxlength="120"></label>
+              <button id="earth-edit-save">Save record revision</button>
+            </div>
+            <p id="earth-edit-status" role="status"></p>
+          </details>
           <details id="earth-import">
             <summary>Import Google Earth file</summary>
             <div class="controls">
@@ -125,7 +191,7 @@
             <div class="controls">
               <label>Import batch <select id="recovery-batch"></select></label>
               <button id="recovery-batch-review" disabled>Preview undo</button>
-              <button id="recovery-delete" disabled>Delete selected GIS record</button>
+              <button id="recovery-delete" disabled>Preview deactivation of selected record</button>
               <label>Archived record <select id="recovery-record"></select></label>
               <button id="recovery-restore" disabled>Preview restore</button>
             </div>
@@ -181,20 +247,6 @@
       </div>
     </section>
 
-    <section class="timeline panel" aria-labelledby="timeline-title">
-      <div class="timeline-header"><h2 id="timeline-title">Video timeline</h2><p id="position"></p></div>
-      <label for="timeline">Select a time point</label>
-      <input type="range" id="timeline" min="0" value="0" step="1">
-      <section id="roof-legend" aria-label="Selected annotation" hidden>
-        <h3>Selected annotation</h3>
-        <p id="roof-legend-summary" aria-live="polite">No annotation selected</p>
-        <details id="roof-legend-details" hidden><summary>Full identifiers</summary><p id="roof-legend-ids"></p></details>
-        <div class="controls">
-          <button id="roof-edit" disabled>Edit polygon</button>
-          <button id="roof-change" disabled>Change link</button>
-        </div>
-      </section>
-    </section>
     <section id="annotation-list" class="panel" aria-label="Roof annotations" hidden>
           <fieldset id="annotation-controls" disabled>
             <legend>Roof annotations</legend>
@@ -211,24 +263,46 @@
             <p class="note">Visual assessment cannot confirm asbestos.</p>
             <p id="roof-link"></p>
             <section id="roof-link-workflow" aria-label="Link annotation to inventory" hidden>
-              <p id="roof-link-steps">Select a saved outline, then select a GIS object on the map.</p>
+              <p id="roof-link-steps">Select a saved outline and a GIS source, then confirm the GIS link.</p>
               <p id="roof-link-canonical" class="note" aria-live="polite"></p>
               <div class="controls">
                 <label>Operator <input id="roof-link-operator" maxlength="120"></label>
                 <button id="roof-link-object" disabled>Link annotation to object</button>
                 <button id="roof-unlink-object" disabled>Unlink</button>
+                <a href="#mapped-roofs">Roof mapping actions</a>
               </div>
             </section>
             <details>
               <summary>GIS-only link controls</summary>
             <div class="controls">
-              <button id="roof-propose">Propose map selection</button>
+              <button id="roof-propose">Suggest selected GIS object</button>
               <button id="roof-confirm">Confirm GIS link</button>
               <button id="roof-unlink">Remove link</button>
               <button id="roof-reload">Reload saved annotations</button>
             </div>
             </details>
           </fieldset>
+    </section>
+
+    <section id="mapped-roofs" class="panel" aria-labelledby="mapped-roofs-title" hidden>
+      <h2 id="mapped-roofs-title">Mapped roofs</h2>
+      <label>Search inventory <input id="mapped-search" type="search"></label>
+      <p id="mapped-source"></p>
+      <label>Canonical InventoryObject <select id="mapped-object"></select></label>
+      <p id="mapped-summary"></p>
+      <label>Roof section <select id="mapped-section"></select></label>
+      <p id="mapped-section-summary"></p>
+      <ul id="mapped-frames"></ul>
+      <p id="mapped-hint" aria-live="polite"></p>
+      <div class="controls">
+        <label>Operator <input id="mapped-operator" maxlength="120"></label>
+        <button id="mapped-link">Link to existing roof</button>
+        <label>New section name <input id="mapped-label" maxlength="200"></label>
+        <button id="mapped-create">Add new roof section to selected building</button>
+        <button id="mapped-building" type="button">Create new building</button>
+        <button id="mapped-unlink">Unlink roof evidence</button>
+      </div>
+      <p id="mapped-status" role="status"></p>
     </section>
 
     <details class="panel details">

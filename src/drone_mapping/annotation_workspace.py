@@ -16,7 +16,7 @@ from pyproj import Transformer
 from pyproj.exceptions import ProjError
 from shapely.geometry import Polygon, box
 from .inventory_sources import CandidateIndex, earth_objects, link_members, members, migrate, reference, visible_earth
-from . import national_inventory as national
+from . import frame_bookmarks, national_inventory as national, roof_identity
 from . import gis_recovery as recovery
 
 
@@ -61,7 +61,8 @@ class WorkspaceStorage:
             pass
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            if (not national.migrated(connection) or not recovery.migrated(connection)) and connection.execute(
+            if (not national.migrated(connection) or not recovery.migrated(connection)
+                    or not roof_identity.migrated(connection) or not frame_bookmarks.migrated(connection)) and connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
                 self.backup()
             connection.execute("""
@@ -80,6 +81,8 @@ class WorkspaceStorage:
             migrate(connection)
             national.migrate(connection)
             recovery.migrate(connection)
+            roof_identity.migrate(connection)
+            frame_bookmarks.migrate(connection)
 
     def backup(self):
         """Back up the committed database, including committed WAL pages."""
@@ -153,12 +156,64 @@ class AnnotationWorkspace(WorkspaceStorage):
         with video.open("rb") as source:
             self.recording_id = file_digest(source, "sha256").hexdigest()
         self.dimensions = {}
+        self.duration_ms = None
         self.lock = Lock()
         super().__init__(directory)
+        if preview.get("flight_id") is not None:
+            with closing(self.connect()) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                roof_identity.register_flight(connection, self.recording_id, preview["flight_id"])
+
+    def bookmarks(self, payload=None):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE" if payload is not None else "BEGIN")
+            if payload is not None:
+                frame_bookmarks.apply(db, self.recording_id, payload, self.duration_ms)
+            return frame_bookmarks.list_for_recording(db, self.recording_id)
 
     def inventory_view(self):
         data = self.gis_state()
         return data["manual"], data["imported"]
+
+    def edit_earth(self, payload):
+        if (not isinstance(payload, dict) or set(payload) !=
+                {"id", "revision", "label", "description", "coordinates", "operator"}):
+            raise ValueError("Invalid Google Earth edit")
+        key = national.text(payload["id"])
+        actor = national.text(payload["operator"], 120)
+        label = national.text(payload["label"])
+        description = payload["description"]
+        if not key.startswith("earth:") or type(payload["revision"]) is not int:
+            raise ValueError("Select a Google Earth feature")
+        if not isinstance(description, str) or len(description) > 2000:
+            raise ValueError("Working description is limited to 2000 characters")
+        coordinates = payload["coordinates"]
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT revision, source_key, record FROM earth_object_revisions
+                                WHERE id=? ORDER BY revision DESC LIMIT 1""", (key,)).fetchone()
+            if not row or key in recovery.tombstones(db):
+                raise ValueError("Select an active Google Earth feature")
+            revision, source_key, raw = row
+            if revision != payload["revision"]:
+                raise RevisionConflict("Record changed. Select it again before editing.")
+            record = json.loads(raw)
+            prior = record.get("working_edits", {})
+            changes = {**prior, "label": label, "description": description.strip()}
+            if coordinates is not None:
+                if (record["geometry_type"] != "Point" or not isinstance(coordinates, list) or len(coordinates) != 2
+                        or any(type(value) not in (int, float) or not -limit <= value <= limit
+                               for value, limit in zip(coordinates, (180, 90)))):
+                    raise ValueError("Enter valid WGS84 longitude and latitude for a point feature.")
+                existing_geometry = visible_earth(record)["geometry"] or {}
+                if coordinates != existing_geometry.get("coordinates"):
+                    changes["geometry"] = {"type": "Point", "coordinates": coordinates}
+            if changes != prior:
+                record.update(revision=revision + 1, revision_kind="working_edit", working_edits=changes)
+                db.execute("INSERT INTO earth_object_revisions VALUES (?, ?, ?, ?)",
+                           (key, revision + 1, source_key, national.encode(record)))
+                national.audit(db, "earth_record", key, "edit", actor, "Edit working record", prior, changes)
+        return {"state": self.gis_state()}
 
     def gis_state(self):
         with closing(self.connect()) as connection, connection:
@@ -344,13 +399,22 @@ class AnnotationWorkspace(WorkspaceStorage):
         return (row[0], json.loads(row[1])) if row else (0, [])
 
     def load(self, index):
-        with closing(self.connect()) as connection:
+        with closing(self.connect()) as connection, connection:
+            connection.execute("BEGIN")
             revision, annotations = self.frame(connection, index)
-        return {"revision": revision, "annotations": annotations}
+            roofs = roof_identity.frame_identities(connection, self.recording_id, self.times[index])
+        return {"revision": revision, "annotations": annotations, **({"roof_links": roofs} if roofs else {})}
+
+    def mapped_roofs(self):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN")
+            return roof_identity.mapped(db, recovery.tombstones(db),
+                                        {time: i for i, time in enumerate(self.times)}, self.recording_id)
 
     def save(self, index, payload):
         fields = {"revision", "annotations"}
-        if (not isinstance(payload, dict) or set(payload) not in (fields, fields | {"link_action"})
+        if (not isinstance(payload, dict) or set(payload) not in
+                (fields, fields | {"link_action"}, fields | {"roof_action"})
                 or type(payload["revision"]) is not int or not isinstance(payload["annotations"], list)
                 or len(payload["annotations"]) > 200):
             raise ValueError("Invalid annotation batch")
@@ -396,14 +460,8 @@ class AnnotationWorkspace(WorkspaceStorage):
                                              "Index explicitly selected annotation source")
             if len({record["id"] for record in records}) != len(records):
                 raise ValueError("Duplicate annotation ID")
-            linked = {}
-            for record in records:
-                identifier = record["gis_object_id"]
-                if identifier:
-                    linked.setdefault(identifier, set()).add(record["id"])
-            for identifier, keys in linked.items():
-                if len(keys) > 1 and any(old.get(key, {}).get("gis_object_id") != identifier for key in keys):
-                    raise ValueError("This building is already linked to an outline in this frame")
+            roof_identity.apply(connection, self.recording_id, self.times[index], old, records,
+                                payload.get("roof_action"))
             revision += 1
             current = {record["id"]: record for record in records}
             for key in old.keys() | current.keys():
@@ -424,7 +482,8 @@ class AnnotationWorkspace(WorkspaceStorage):
             connection.execute("INSERT OR REPLACE INTO frames VALUES (?, ?, ?, ?)", (
                 self.recording_id, self.times[index], revision, json.dumps(records, allow_nan=False),
             ))
-        return {"revision": revision, "annotations": records}
+            roofs = roof_identity.frame_identities(connection, self.recording_id, self.times[index])
+        return {"revision": revision, "annotations": records, **({"roof_links": roofs} if roofs else {})}
 
     def explicit_link(self, db, annotations, old, action, objects, groups):
         if (not isinstance(action, dict) or set(action) !=

@@ -1,9 +1,12 @@
 ﻿const byId = (id) => document.getElementById(id);
 const {points, objects, warnings, report_available, reversal_summary, video_available,
-  workspace_enabled, recording_id, frame_times_ms, basemap, playback, object_layers = [],
+  workspace_enabled, recording_id, frame_times_ms, frame_rotation, basemap, playback, object_layers = [],
   local_objects = [], earth_objects = [], gis_flags = {}} =
   JSON.parse(byId("preview-data").textContent);
 const map = byId("map");
+const mapWorld = byId("map-world");
+const alignCamera = byId("align-camera");
+const northUp = byId("north-up");
 const markers = byId("markers");
 const heading = byId("heading");
 const cameraDirection = byId("camera-direction");
@@ -20,8 +23,8 @@ const showBuildings = byId("show-buildings");
 const showFlight = byId("show-flight");
 const showCamera = byId("show-camera");
 const workspace = workspace_enabled ? window.createAnnotationEditor([...objects, ...local_objects, ...earth_objects],
-  recording_id, frame_times_ms) : null;
-let gisEditor, inventory, player;
+  recording_id, frame_times_ms, frame_rotation, updateCompass) : null;
+let gisEditor, inventory, player, mappedRoofs;
 let flags = gis_flags;
 let filterCache;
 if (workspace) {
@@ -31,7 +34,8 @@ if (workspace) {
     document.documentElement.style.setProperty("--photo-share", width + "%");
   });
 }
-if (!workspace) byId("frame-image").after?.(byId("frame-steps"));
+if (!workspace) byId("frame-image").after?.(byId("frame-steps"), slider.closest?.(".timeline"));
+workspace?.onSelectionChange(() => selectObject(null));
 
 function svg(tag, attributes) {
   const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -187,6 +191,41 @@ byId("route").append(svg("path", {d: path.join(" ")}));
 let selected = -1;
 const initialView = [0, 0, 1000, 650];
 let view = initialView;
+let mapRotation = 0;
+const radians = Math.PI / 180;
+const normalize = (angle) => ((angle % 360) + 360) % 360;
+const degrees = (angle) => normalize(Math.round(angle)) + "°";
+
+function updateCompass(index, imageRotation) {
+  const compass = byId("camera-compass");
+  compass.hidden = index === undefined;
+  if (compass.hidden) return;
+  const {gimbal_yaw: yaw, gimbal_pitch: pitch, gimbal_roll: roll} = points[index];
+  const x = -Math.sin(yaw * radians);
+  const y = Math.sin(pitch * radians) * Math.cos(yaw * radians);
+  const available = [yaw, pitch, roll].every(Number.isFinite) && Math.hypot(x, y) >= 0.05
+    && (frame_rotation == null || frame_rotation % 90 === 0);
+  const arrow = byId("camera-north-arrow");
+  arrow.toggleAttribute("hidden", !available);
+  if (available) {
+    const north = normalize(Math.atan2(x, -y) / radians - roll + imageRotation);
+    arrow.setAttribute("transform", `rotate(${north} 12 12)`);
+  } else arrow.removeAttribute("transform");
+  byId("camera-compass-status").textContent = available ? "N · Experimental" : "North unavailable";
+}
+
+function rotateVector([x, y], angle) {
+  const cosine = Math.cos(angle * radians), sine = Math.sin(angle * radians);
+  return [x * cosine - y * sine, x * sine + y * cosine];
+}
+
+function rotatedBounds([left, top, right, bottom], angle) {
+  const x = (left + right) / 2, y = (top + bottom) / 2;
+  return extentOf([[left, top], [right, top], [right, bottom], [left, bottom]].map(([px, py]) => {
+    const [dx, dy] = rotateVector([px - x, py - y], angle);
+    return [x + dx, y + dy];
+  }));
+}
 const mapped = coordinates.filter(Boolean).length;
 byId("map-status").textContent = mapped + " of " + points.length + " time points mapped";
 byId("layer-errors").textContent = object_layers.flatMap(({name, error, count}) => error
@@ -303,13 +342,15 @@ function selectObject(building) {
   if (!inventory?.pairing()) workspace?.chooseObject(object ?? null);
   gisEditor?.selected(object);
   inventory?.selected(object);
+  mappedRoofs?.fromMap(object?.id, flags[object?.id]?.inventory_id);
 }
 
 function selectedMapData(object) {
   const state = flags[object?.id];
+  byId("object-roof-details").hidden = !state?.inventory_id;
   byId("object-inventory").textContent = [
     state?.inventory_id && "Inventory " + state.inventory_id,
-    state?.video_linked && "Video-linked",
+    state && state.frame_count + " distinct video frames",
     state?.verified && "Verified evidence",
   ].filter(Boolean).join(" · ");
 }
@@ -414,15 +455,22 @@ function drawBuildings(viewport, pixelsPerUnit) {
       objectElements.set(building, shape);
       objectGroup.append(shape);
       const data = flags[building.object.id];
-      if (data?.video_linked || data?.verified) {
+      const imported = importedBuildings.has(building.object.id);
+      const manual = building.object.id.startsWith("local:");
+      if (data?.frame_count || data?.verified || imported || manual) {
         const [left, top, right] = building.extent;
         const badge = svg("text", {x: (left + right) / 2, y: top, class: "gis-map-badge"});
-        badge.textContent = [data.video_linked && "V", data.verified && "E"].filter(Boolean).join(" ");
+        badge.textContent = [data?.frame_count, data?.verified && "E", imported && "GE", manual && "M"]
+          .filter(Boolean).join(" ");
         byId("gis-badges").append(badge);
         objectBadges.set(building, badge);
       }
     }
-    objectBadges.get(building)?.setAttribute("font-size", 12 / pixelsPerUnit);
+    const badge = objectBadges.get(building);
+    if (badge) {
+      badge.setAttribute("font-size", 12 / pixelsPerUnit);
+      badge.setAttribute("transform", `rotate(${-mapRotation} ${badge.getAttribute("x")} ${badge.getAttribute("y")})`);
+    }
   }
 }
 
@@ -451,13 +499,15 @@ let layerView;
 function drawMap() {
   const [left, top, width, height] = view;
   map.setAttribute("viewBox", view.join(" "));
+  mapWorld.setAttribute("transform", `rotate(${mapRotation} ${left + width / 2} ${top + height / 2})`);
   const pixelsPerUnit = map.getScreenCTM?.()?.a || 1000 / width;
   gisEditor?.draw(pixelsPerUnit);
   const rect = map.getBoundingClientRect?.();
   const paddingX = Math.max(0, ((rect?.width ?? 0) / pixelsPerUnit - width) / 2);
   const paddingY = Math.max(0, ((rect?.height ?? 0) / pixelsPerUnit - height) / 2);
-  const viewport = [left - paddingX, top - paddingY, left + width + paddingX, top + height + paddingY];
-  const layerKey = [...viewport, pixelsPerUnit, showBasemap.checked, showBuildings.checked].join(" ");
+  const viewport = rotatedBounds([left - paddingX, top - paddingY, left + width + paddingX, top + height + paddingY],
+    -mapRotation);
+  const layerKey = [...viewport, mapRotation, pixelsPerUnit, showBasemap.checked, showBuildings.checked].join(" ");
   if (layerKey !== layerView) {
     drawTiles(viewport, pixelsPerUnit);
     drawBuildings(viewport, pixelsPerUnit);
@@ -465,6 +515,7 @@ function drawMap() {
   }
   zoomIn.disabled = !origin || width <= minViewWidth();
   zoomOut.disabled = !origin || width >= maxViewWidth;
+  alignCamera.disabled = !origin || !Number.isFinite(points[selected].gimbal_yaw);
   const markerScale = width / 1000;
   markerElements.forEach((marker, index) => {
     if (marker) marker.setAttribute("transform", "translate(" + coordinates[index].join(" ") + ") scale(" + markerScale + ")");
@@ -554,8 +605,7 @@ function showFrame(index, source) {
     byId(field).textContent = point[field] === null ? "Unavailable" : point[field] + unit;
   }
   const yaw = point.gimbal_yaw;
-  byId("camera-heading").textContent = yaw === null ? "Unavailable"
-    : new Intl.NumberFormat("en", {maximumFractionDigits: 3}).format((yaw % 360 + 360) % 360) + "°";
+  byId("camera-heading").textContent = Number.isFinite(yaw) ? degrees(yaw) + " · Experimental" : "Unavailable";
   if (video_available) {
     byId("frame-image").replaceChildren();
     byId("frame-status").textContent = "Loading frame for " + videoTime(point.seconds) + "…";
@@ -585,7 +635,7 @@ function zoom(factor, anchor) {
 let drag = null;
 let suppressPointerClick = false;
 function pointerPosition(event) {
-  const matrix = map.getScreenCTM();
+  const matrix = mapWorld.getScreenCTM();
   if (!matrix) return null;
   const point = map.createSVGPoint();
   point.x = event.clientX;
@@ -620,7 +670,8 @@ map.addEventListener("pointermove", (event) => {
     map.classList.add("dragging");
   }
   const [left, top, width, height] = drag.view;
-  view = [left - dx / drag.scale, top - dy / drag.scale, width, height];
+  const [worldX, worldY] = rotateVector([dx, dy], -mapRotation);
+  view = [left - worldX / drag.scale, top - worldY / drag.scale, width, height];
   drawMap();
 });
 function finishDrag(event) {
@@ -633,7 +684,8 @@ map.addEventListener("pointerleave", (event) => {
   if (!drag?.active) finishDrag(event);
 });
 
-function fitExtent([left, top, right, bottom]) {
+function fitExtent(extent) {
+  const [left, top, right, bottom] = rotatedBounds(extent, mapRotation);
   const width = Math.max(minViewWidth(), (right - left) * 1.35, (bottom - top) * 1.35 / 0.65);
   const height = width * 0.65;
   view = [(left + right - width) / 2, (top + bottom - height) / 2, width, height];
@@ -659,9 +711,22 @@ previous.addEventListener("click", () => select(selected - 1));
 next.addEventListener("click", () => select(selected + 1));
 zoomIn.addEventListener("click", () => zoom(0.625));
 zoomOut.addEventListener("click", () => zoom(1.6));
+function orientMap(angle, aligned = false) {
+  mapRotation = angle;
+  byId("map-north-arrow").setAttribute("transform", `rotate(${angle} 12 12)`);
+  northUp.setAttribute("aria-pressed", String(!aligned));
+  byId("map-orientation-status").textContent = aligned ? degrees(-angle) + " up · Experimental" : "North up";
+  drawMap();
+}
+alignCamera.addEventListener("click", () => {
+  const yaw = points[selected]?.gimbal_yaw;
+  if (!Number.isFinite(yaw) || !window.confirm("Align using the experimental gimbal yaw? Its geographic reference is unverified.")) return;
+  orientMap(-normalize(yaw), true);
+});
+northUp.addEventListener("click", () => orientMap(0));
 fit.addEventListener("click", () => {
   const extra = [...localBuildings.values(), ...importedBuildings.values()].map(({extent}) => extent).filter(Boolean);
-  if (extra.length) fitExtent(extentOf(corners([[0, 0, 1000, 650], ...extra])));
+  if (extra.length || mapRotation) fitExtent(extentOf(corners([[0, 0, 1000, 650], ...extra])));
   else {
     view = initialView;
     drawMap();
@@ -692,6 +757,7 @@ resetMap.addEventListener("click", () => {
     if (!toggle.disabled) toggle.checked = true;
   }
   view = initialView;
+  orientMap(0);
   updateLayers();
 });
 if (typeof ResizeObserver !== "undefined") new ResizeObserver(drawMap).observe(map);
@@ -768,12 +834,18 @@ if (workspace && window.createInventoryPanel) {
       // The persisted frame remains available if a layer refresh fails.
     }
   }
-  workspace.onPersist(refreshFlags);
+  mappedRoofs = window.createMappedRoofs?.(workspace, (ids) => {
+    const available = ids.map(find).filter(Boolean);
+    const entry = available.find((item) => objectElements.has(item)) ?? available[0];
+    selectObject(entry ?? null);
+    if (entry?.extent) fitExtent(entry.extent);
+  }, select);
+  workspace.onPersist(() => { refreshFlags(); mappedRoofs?.refresh(); });
   workspace.mapGroups(flags);
   inventory = window.createInventoryPanel({
     imports: earth_objects,
     selectionDetails: (detail) => workspace.selectionDetails(detail),
-    flagsChanged: refreshFlags,
+    flagsChanged: () => { refreshFlags(); mappedRoofs?.refresh(); },
     applyState: (state, fitImport = false) => {
       flagRequest++;
       setFlags(state.flags);
@@ -803,6 +875,7 @@ if (workspace && window.createInventoryPanel) {
       if (previousId) selectObject(find(previousId) ?? null);
       layerView = null;
       updateLayers();
+      mappedRoofs?.refresh();
     },
     select: (id) => selectObject(find(id) ?? null),
     chooseGeometry: (id, geometry) => {

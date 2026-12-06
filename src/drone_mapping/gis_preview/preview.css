@@ -73,6 +73,11 @@ main {
 .yaw-key { border: .4rem solid transparent; border-bottom-color: var(--amber); border-top: 0; }
 .camera-key { border: .4rem solid transparent; border-bottom-color: #e8a5fa; border-top: 0; }
 .north { position: absolute; top: .5rem; left: .5rem; padding: .25rem .45rem; border-radius: .35rem; background: #151f2d; pointer-events: none; }
+.annotation-surface { position: relative; }
+.compass { display: inline-flex; align-items: center; gap: .25rem; }
+.compass svg { fill: currentColor; flex: none; }
+#camera-compass { position: absolute; top: .5rem; right: .5rem; background: #151f2d; color: #fff9e5;
+  padding: .25rem .45rem; border-radius: .35rem; font-size: .85rem; pointer-events: none; }
 #map { width: 100%; height: var(--surface-height); display: block; cursor: grab; touch-action: none; }
 #map.dragging { cursor: grabbing; }
 #map-empty { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); text-align: center; pointer-events: none; }
@@ -93,6 +98,26 @@ button:hover:not(:disabled) { background: #344c68; }
 button:disabled { opacity: .45; cursor: default; }
 button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
 .timeline { align-self: start; }
+#annotation-editor { grid-template-columns: max-content minmax(0, 1fr); }
+#annotation-editor > :not(#frame-steps, .timeline) { grid-column: 1 / -1; }
+#annotation-editor .timeline { min-width: 0; }
+#frame-steps { align-self: center; }
+.bookmark-strip { position: relative; min-height: 1.25rem; margin-inline: .55rem; }
+.bookmark-strip button { position: absolute; padding: .25rem; min-width: .75rem; min-height: .9rem;
+  transform: translateX(-50%); background: #ffc100; }
+#bookmark-timeline li { overflow-wrap: anywhere; }
+#roof-link, #object-id, #object-source-id, #object-inventory { overflow-wrap: anywhere; }
+#inventory-record, #recovery-record, #recovery-batch, #gis-local { max-width: 100%; }
+#inventory-related button, #inventory-candidates button { max-width: 100%; overflow-wrap: anywhere; }
+#roof-link[data-state="confirmed"] { border-inline-start: 4px solid #6cf5e0; padding-inline-start: .5rem; }
+#roof-link[data-state="proposed"] { border-inline-start: 4px dashed #ffc100; padding-inline-start: .5rem; }
+#roof-link[data-state="unlinked"] { border-inline-start: 4px solid var(--muted); padding-inline-start: .5rem; }
+@media (max-width: 850px) {
+  #annotation-editor { grid-template-columns: minmax(0, 1fr); }
+}
+#mapped-roofs select, #mapped-roofs input { max-width: 100%; }
+#mapped-roofs p, #mapped-roofs li { overflow-wrap: anywhere; }
+#roof-guide [aria-current="step"] { font-weight: 700; }
 .timeline label { display: block; margin-top: .65rem; color: var(--muted); }
 input[type="range"] { width: 100%; margin: .55rem 0 .75rem; accent-color: var(--cyan); }
 .details { grid-column: 1 / -1; }
@@ -127,12 +152,7 @@ dd { margin: 0; text-align: right; }
 #annotation-controls label { display: inline-block; margin: .25rem; }
 #annotation-controls select { max-width: 100%; font: inherit; }
 #annotation-controls .controls { margin-top: .45rem; }
-#object-status, #object-id, #object-source-id, #roof-link {
-  max-width: min(100%, 36ch);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+#object-status, #object-id, #object-source-id, #roof-link { overflow-wrap: anywhere; }
 .object.local-object { stroke-dasharray: 5 3; }
 .object.local-object:not(.linked, .selected, .inventory-related) { fill: #6bc7a745; stroke: #91e0c7; }
 .object.imported-object { fill: #bc9bea45; stroke: #cba8ff; }

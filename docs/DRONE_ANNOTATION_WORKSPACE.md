@@ -8,20 +8,106 @@ Iz korena projekta pokrenite sledeću PowerShell komandu. Potrebni su Python sa 
 
 Ime MP4 fajla mora da se podudara sa poljem `source_filename` ako je navedeno u manifestu. `--objects` se može ponoviti za više lokalnih slojeva. GeoJSON koristi WGS 84 ako CRS nije naveden. Za drugi CRS koristite `--objects-crs`. Ako pored manifesta postoji `sync_report.json`, server ga učitava automatski.
 
+### Guided Roof Mapping v1
+
+Otvorite **Help / How to map roofs**. Vodič označava trenutni korak i ima prečice do odgovarajućih kontrola.
+
+1. Izaberite kadar pomoću timeline-a ili dugmadi **Previous** i **Next**.
+2. Kliknite **New outline**, obeležite najmanje tri ugla, proverite **Material** i kliknite **Save**. Za postojeću sačuvanu konturu koristite listu **Outline**.
+3. Izaberite OSM, ručni ili uvezeni GIS objekat i proverite puni **GIS ID** pored mape. Unesite operatera u **Roof annotations** i kliknite **Link annotation to object**, **Create inventory object and link** ili **Change link**, prema prikazanoj akciji. Sam izbor GIS objekta samo menja prikaz. Ako zgrada nema GIS zapis, **Create new building** otvara postojeći ručni editor. Sačuvajte GIS zapis, pa potvrdite vezu. Za već izabran GIS zapis bez kanonskog objekta, isto dugme vodi do akcije **Create inventory object and link**.
+4. U **Mapped roofs** pregledajte krovne sekcije i broj različitih kadrova. Izaberite postojeću sekciju. Za drugi fizički krov na istoj zgradi unesite naziv nove sekcije.
+5. Unesite operatera u **Mapped roofs**, kliknite **Add to existing roof** ili **Add new roof section to selected building** i potvrdite. Na sledećem kadru ponovite korake 1–3 i izaberite istu sekciju ako vidite isti krov. Sekcija prihvata jednu anotaciju po snimku i vremenu kadra. **Change roof link** i **Unlink roof evidence** menjaju vezu uz audit zapis. **Open frame** otvara kadar iz trenutno učitanog snimka.
+
+**Full identifiers** prikazuje redni broj anotacije u kadru (npr. `#01`), UUID anotacije, kanonski InventoryObject UUID, RoofSection UUID i izvorni GIS ID kada postoje. Jedna zgrada može imati više krovnih sekcija, a jedna sekcija više kadrova. Za snimke istog leta možete zadati isti `--flight-id`. Panel razlikuje broj kadrova, dodeljene letove i snimke bez identifikatora leta.
+
+Za vežbu pokrenite isti interfejs sa sintetičkim video snimkom i GIS poligonom. Svako pokretanje pravi zasebnu privremenu SQLite bazu, koja se briše pri urednom gašenju.
+
+```powershell
+Remove-Item Env:PROJ_LIB, Env:PROJ_DATA, Env:GDAL_DATA -ErrorAction SilentlyContinue
+.\.venv\Scripts\python.exe -m drone_mapping.camera_gis_preview --roof-demo --port 0
+```
+
+Otvorite ispisanu adresu. Ucrtajte veći pravougaonik u oba kadra i povežite obe anotacije sa istom sekcijom. Ucrtajte manji pravougaonik u drugom kadru i kreirajte drugu sekciju pod istim objektom. Proverite da sekcije prikazuju dva i jedan kadar. Ranije potvrđene GIS veze bez krovne sekcije ostaju vidljive uz objekat i zahtevaju izbor sekcije. Za kadar iz drugog snimka otvorite taj snimak zasebno.
+
+Migracija dodaje `roof_frame_links_v1` i `roof_recording_flights`. Pre otvaranja postojeće baze sa novom šemom Workspace pravi privatni SQLite backup i proverava `PRAGMA integrity_check`. Postojeći poligoni, GIS reference, inventarski UUID-jevi i audit istorija ostaju dostupni. Povezivanje upisuje privatnu referencu na kadar i događaj u audit bez promene geometrije ili statusa objave.
+
 ### Provera videa, GIS-a i povezivanja
 
-1. Otvorite **Play or seek video** i premotajte video u plejeru. Telemetrija i editor biraju najbliže vreme iz manifesta. Donji timeline i dugmad **Previous** i **Next** iznad platna biraju precizne korake iz manifesta. Ako čuvanje anotacija ne uspe, proverite poruku i ponovite upis pre prelaska na drugi kadar.
+Nova kontura ima početnu procenu **Visually suspected fibre cement**. Pre čuvanja možete izabrati **Unknown** ili **Other**. Početna procena važi za novu konturu i nema uticaja na verifikaciju dokaza ili objavu.
+
+- **No GIS link** označava konturu bez sačuvane GIS veze ili predloga.
+- **Selected GIS object (not yet linked)** označava objekat izabran na mapi za moguću vezu. Sam klik ne upisuje vezu na konturu.
+- **Suggested candidate (not confirmed)** označava predlog za konturu. Dugme **Suggest selected GIS object** priprema predlog, a **Save** ga upisuje kao nepotvrđen.
+- **Linked GIS object** označava sačuvanu potvrđenu GIS vezu. Ako izaberete drugi objekat na mapi, prikazaće se i novi izbor dok je prethodna veza i dalje sačuvana.
+
+### Operator workflow v1 extension
+
+Use a test workspace directory and a synthetic video and GIS layer to exercise changes without writing to the production database. The isolated Chromium test in `tests/test_annotation_workspace.py` creates these fixtures automatically.
+
+For a manual run, launch from an empty temporary working directory so the CLI creates its relative `outputs/annotation_workspace` there. Start in the project root and substitute absolute paths to test media:
+
+```powershell
+$workspacePython = (Resolve-Path .\.venv\Scripts\python.exe).Path
+$operatorTestDirectory = Join-Path $env:TEMP ("azbest-operator-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $operatorTestDirectory | Out-Null
+Push-Location $operatorTestDirectory
+try {
+  & $workspacePython -m drone_mapping.camera_gis_preview --workspace --manifest "C:\test\manifest.json" --video "C:\test\clip.mp4" --objects "C:\test\buildings.geojson"
+} finally {
+  Pop-Location
+}
+```
+
+1. Draw and save two roof polygons in the same frame. Verify the material default on each new outline and override one before saving. Select one outline, choose a GIS object and save a proposal. Check the full source ID and status, then confirm the link. Click another map object and check that the confirmed and selected objects appear separately. Switch outline or frame and check that the map selection clears. **Full identifiers** includes **Copy identifiers**.
+2. Resize the browser. On desktop, **Previous** and **Next** sit beside the timeline above the canvas. On a narrow screen, they stack above it. The annotation legend follows the canvas. Canvas outlines without a saved confirmed GIS link are dashed.
+3. Link both outlines in one frame to the same canonical object, then link a third in another frame. The map badge should go from **1** to **2**. Click the object and follow **Roof sections and linked annotations** to inspect the object, roof section and annotation IDs. **GE**, **M**, and **E** denote Google Earth, manual GIS, and verified evidence. Frame count and assigned flight count are separate.
+4. In **Play or seek video**, pause between annotation times, enter creator and reason, and click **Mark frame**. The optional note appears with the mark. Click a timeline mark to seek to its playback timestamp. Delete a mark with **Delete mark** and restore it with **Undo deletion**, including after restarting. A mark records a review candidate independently of annotation autosave and inventory.
+5. Enter a full or unique leading Google Earth ID under **Find by GIS ID** and press Enter. On the production database, the example prefix `earth:a7ab09b3-827b-44e4-9a1c` matched the active record `earth:a7ab09b3-827b-44e4-9a1c-e253ca4ab7e5` in a read-only query. Use a synthetic feature to test writes. **Edit selected Google Earth record** saves a new working revision for name, description, and point longitude/latitude. Line and polygon edits currently cover name and description. In **Import history and recovery**, use **Preview deactivation of selected record**, review dependencies, enter the operator, and confirm. Use **Preview restore** for a singly deactivated feature. Annotations, associated sources, evidence and roof-section frame links can block deactivation. Use the batch controls only for a batch operation.
+
+The `frame_bookmarks` migration adds a private table keyed by `(recording_id, id)`, indexed by recording and millisecond timestamp. It stores the optional flight ID, creator, reason, note, creation time and deletion time. Deletion is reversible and the most recent deletion is available after restart. The existing SQLite online backup and integrity check run before upgrading an existing workspace. Google Earth edits use existing revision and audit tables. The imported attributes, original geometry, normalized source geometry, raw import and batch records remain available. The original source geometry still drives import matching.
+
+### Camera Compass & GIS Orientation
+
+U lokalnom letu DJI_0858, CSV sadrži `OSD.yaw` za letelicu i `GIMBAL.yaw/pitch/roll` za gimbal. U četiri proverena uzorka iz manifesta gimbal pitch je −27,7°, roll je približno −90°, a yaw gimbala je blizu yaw-a letelice. Manifest označava sinhronizaciju kao provizornu i konvenciju uglova kao neproverenu. SRT ne daje orijentaciju kamere. U MP4 je FFprobe prijavio display matrix sa rotacijom 90° suprotno kazaljci na satu. Rotacija prikaza je proverljiva iz MP4 metapodataka. Yaw letelice ostaje zaseban podatak, a procena smera kamere je eksperimentalna. Nedostaju potvrđen geografski referentni okvir gimbala, kalibracija kamere u odnosu na gimbal i nezavisna provera vremena i smera za konkretan kadar.
+
+- U editoru se JPEG dekodira u originalne piksele bez automatske rotacije. Početni prikaz koristi MP4 rotaciju u smeru kazaljke na satu ili postojeći podrazumevani ugao od 270° kad rotacija nije navedena. Dugmad rotiraju prikaz za 90°. Koordinate anotacije ostaju u originalnim pikselima.
+- Za eksperimentalnu projekciju, `ψ` je gimbal yaw u smeru kazaljke od pretpostavljenog geografskog severa, `θ` je pitch sa negativnim nagibom naniže, a `ρ` roll u smeru kazaljke oko optičke ose. U koordinatama slike `x = −sin(ψ)`, `y = sin(θ) × cos(ψ)`. Ugao strelice od vrha slike je `wrap360(atan2(x, −y) × 180/π − ρ + R)`, gde je `R` prikazana rotacija JPEG-a (početna rotacija plus korisnički koraci). Ovo je projekcija pravca na ravninu slike oko optičke ose. Bez sva tri ugla, uz rotaciju van koraka od 90°, ili ako je dužina projekcije manja od 0,05, prikaz je **North unavailable**. Očitavanja koriste uzorak izabranog vremena manifesta. Postojeći sinhronizator interpolira uglove najkraćim lukom.
+- Mapa počinje sa severom gore. **Align to camera** traži potvrdu i rotira GIS prikaz za `−wrap360(ψ)` oko centra prikaza. **North up** vraća rotaciju na 0°. Raster, geometrije, putanja i prostorni markeri koriste istu transformaciju. Oznake ostaju uspravne. Poravnanje je ručno i ostaje na izabranom uglu tokom premotavanja. Kod GIS uređivanja, inverzna transformacija vraća klik iz ekrana u koordinate mape pre preračunavanja u geografsku dužinu i širinu.
+
+Za ručnu proveru otvorite snimak sa usklađenim manifestom i georeferenciranom podlogom. Menjajte kadar i rotirajte snimak u četiri položaja. Proverite oznaku **Experimental** ili **North unavailable**. Izaberite zgradu, potvrdite **Align to camera** i proverite da selekcija i GIS ID ostaju isti. Probajte zum oko kursora, pomeranje mape, **Fit selected** i pomeranje temena u probnoj bazi. Na kraju kliknite **North up**. U uskom prozoru proverite vidljivost kompasa i oba dugmeta.
+
+### Adjacent near-duplicate recommendations
+
+Read-only audit of DJI_0858 and the matching local telemetry export:
+
+| Source | Available fields and limits |
+| --- | --- |
+| Extracted DJI SRT | 38 timed captions with GPS, distance, relative height, horizontal and vertical speed, aperture, shutter, ISO, EV and `DZOOM`. All 38 `DZOOM` entries were **1.000×**. No aircraft or gimbal attitude fields appeared in these captions. |
+| Flight CSV | Aircraft latitude, longitude, height, altitude, XYZ/horizontal speed and yaw/pitch/roll. Gimbal yaw/pitch/roll are populated. No zoom or focal-length column appeared in this export. |
+| MP4 metadata via FFprobe | 38-second H.264 video at 1920×1080 and 30000/1001 fps, a DJI subtitle stream and a DJI.Meta data stream. Container tags include creation time and a location. FFprobe did not expose per-frame zoom or motion from the proprietary DJI.Meta stream. |
+
+For an optional offline pass, compare adjacent candidates within a short time window. Require synchronized valid aircraft position/height and attitude, stable gimbal angles with wraparound handled, and high similarity between bounded-size decoded images. If motion telemetry is missing or the alignment is unreliable, leave the pair unclassified. Calibrate thresholds against independently reviewed pairs. Treat observed zoom changes or markedly better sharpness, exposure and usable roof detail as reasons to offer that frame for review. Use image detail as its own signal when zoom is absent. Keep manually marked frames visible regardless of similarity. The output is an operator recommendation only. It never changes annotations, inventory links, material assessments or evidence. This pass is proposed here and does not run during editing.
+
+On the Windows workstation, inherited PostgreSQL `PROJ_LIB` caused Rasterio/GDAL to open an incompatible PROJ database. Run the workspace or its tests from a PowerShell session with those overrides removed so the virtual environment uses its own data:
+
+```powershell
+Remove-Item Env:PROJ_LIB, Env:PROJ_DATA, Env:GDAL_DATA -ErrorAction SilentlyContinue
+```
+
+### Rad sa kadrovima i inventarom
+
+1. Otvorite **Play or seek video** i premotajte video u plejeru. Telemetrija i editor biraju najbliže vreme iz manifesta. Timeline i dugmad **Previous** i **Next** iznad platna biraju precizne korake iz manifesta. Ako čuvanje anotacija ne uspe, proverite poruku i ponovite upis pre prelaska na drugi kadar.
 2. Proverite brojeve **OSM / MANUAL / IMPORTED** i poruke pored mape. **Fit GIS objects** prikazuje uključene vektorske slojeve, **Fit flight** putanju, a **Fit selected** izabranu geometriju. Zumirajte i pomerite mapu pa kliknite poligon. GeoJSON slojevi sa različitim CRS-ovima mogu imati pojedinačni deklarisani CRS u svojim datotekama. `--objects-crs` primenjuje isti CRS na sve GeoJSON ulaze.
 3. Izaberite sačuvan **Outline**, zatim GIS objekat. U delu za povezivanje proverite kanonski ID ili ponudu za kreiranje, unesite operatera i potvrdite vezu. Ako su prikazani drugi kanonski kandidati, proverite ih pre kreiranja zasebnog identiteta. **Change link** i **Unlink** beleže istoriju veze.
 4. U **Import Google Earth file** izaberite lokalni KML/KMZ i kliknite **Preview import**. Proverite brojeve i prijavljene nevalidne zapise. Unesite operatera i kliknite **Confirm import**. Mapa i lista izvora osvežavaju se u istoj kartici.
 
 **Selected annotation** koristi iste oznake `#01`, `#02` kao platno i lista poligona. **Full identifiers** prikazuje kopirljive identifikatore. Za promenu postojeće konture kliknite **Edit polygon**, pomerite teme i koristite **Undo**, **Redo**, **Save** ili **Cancel edit**. Ako upis ne odgovori za osam sekundi, kadar i lokalne izmene ostaju otvoreni. Ponovite upis ili proverite sačuvanu verziju ako je server možda primio prethodni zahtev.
 
-**Video-linked** i **Verified evidence** su dodatni filteri nad izvorima. Oznake **V** i **E** mogu se pojaviti zajedno. Mapa po kanonskom objektu prikazuje jednu geometriju od trenutno uključenih izvora. Prednost imaju ručni otisak, OSM otisak, uvezeni poligon, pa uvezena linija ili tačka. Ostali izvori dostupni su u detaljima inventarskih veza. Filteri menjaju samo prikaz.
+**Video-linked** i **Verified evidence** su dodatni filteri nad izvorima. Broj kadrova i oznaka **E** mogu se pojaviti zajedno. Mapa po kanonskom objektu prikazuje jednu geometriju od trenutno uključenih izvora. Prednost imaju ručni otisak, OSM otisak, uvezeni poligon, pa uvezena linija ili tačka. Ostali izvori dostupni su u detaljima inventarskih veza. Filteri menjaju samo prikaz.
 
 ### Arhiviranje i oporavak GIS zapisa
 
-U **Import history and recovery** izaberite batch po nazivu izvora, vremenu, broju zapisa i punom ID-ju. **Preview undo** pokazuje tačne zapise i zavisnosti pre potvrde. **Delete selected GIS record** radi istu proveru za odabrani ručni ili uvezeni izvor. Upišite operatera i potvrdite tek posle pregleda. **Preview restore** vraća pojedinačni arhivirani zapis, a **Preview restore batch** vraća zapise arhivirane zajedno iz tog batch-a.
+U **Import history and recovery** izaberite batch po nazivu izvora, vremenu, broju zapisa i punom ID-ju. **Preview undo** pokazuje tačne zapise i zavisnosti pre potvrde. **Preview deactivation of selected record** radi istu proveru za odabrani ručni ili uvezeni izvor. Upišite operatera i potvrdite tek posle pregleda. **Preview restore** vraća pojedinačni arhivirani zapis, a **Preview restore batch** vraća zapise arhivirane zajedno iz tog batch-a.
 
 Aktivne video-veze, drugi aktivni izvori, dokazi i naknadne revizije mogu blokirati poništavanje. Ispravite ili raskinite video-vezu u njenom kadru, ili evidentirajte pregledanu korekciju kao novu reviziju izvora. Batch koji je menjao postojeći zapis zahteva zasebnu korekciju. Oporavak menja vidljivost izvora, uz očuvanje originalnog uvoza, UUID-a i istorije.
 

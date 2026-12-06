@@ -25,8 +25,8 @@ function photoOriginal(view, [a, b, c, d, e, f], position) {
   return [a * (x - e) + b * (y - f), c * (x - e) + d * (y - f)];
 }
 
-function createAnnotationEditor(objects, recordingId, frameTimes) {
-  const defaultTurn = 3;
+function createAnnotationEditor(objects, recordingId, frameTimes, frameRotation, compass = () => {}) {
+  const defaultTurn = Number.isFinite(frameRotation) && frameRotation % 90 === 0 ? frameRotation / 90 : 3;
   const get = (id) => document.getElementById(id);
   const root = get("annotation-editor");
   const canvas = get("annotation-canvas");
@@ -34,16 +34,21 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
   const status = (message) => { get("annotation-status").textContent = message; };
   const labels = new Map(objects.map(({id, label}) => [id, label]));
   const field = (id) => get("roof-" + id);
+  const defaultMaterial = "visually_suspected_fibre_cement";
   let image, index, revision, records = [], saved = "[]", selected = null;
   let pending = null, saving = null, ready = false, candidate = null, outline = null, drag = null, pan = false;
-  let outlineId, linkChanged = () => {};
+  let outlineId, outlineMaterial, linkChanged = () => {};
+  let lastSelection = null, selectionChanged = () => {};
   let canonical = null;
+  let roofLinks = {}, roofSelection = () => {};
   let editing = null, persisted = () => {};
   let mapGroups = {};
   let linkReferences = new Map();
+  let savedLinks = new Map();
   let undo = [], redo = [], outlineRedo = [], view, size;
   let fitting = true;
   let turn = defaultTurn;
+  get("photo-rotation").textContent = turn * 90 + "°";
   const matrix = () => photoRotation(turn, image.naturalWidth, image.naturalHeight);
   const orientedSize = () => turn % 2
     ? [image.naturalHeight, image.naturalWidth] : [image.naturalWidth, image.naturalHeight];
@@ -69,11 +74,12 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     ctx.scale(view.scale, view.scale);
     ctx.transform(...matrix());
     ctx.drawImage(image, 0, 0, image.naturalWidth, image.naturalHeight);
-    function trace(points, closed, highlight) {
+    function trace(points, closed, highlight, unlinked = false) {
       if (!points.length) return;
       ctx.beginPath();
       points.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
       ctx.lineWidth = 2 / view.scale;
+      ctx.setLineDash(unlinked ? [6 / view.scale, 4 / view.scale] : []);
       ctx.strokeStyle = highlight ? "#ffdd73" : "#6cf5e0";
       if (closed) {
         ctx.closePath();
@@ -81,6 +87,7 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
         ctx.fill();
       }
       ctx.stroke();
+      ctx.setLineDash([]);
       if (highlight) for (const [x, y] of points) {
         ctx.beginPath();
         ctx.arc(x, y, 4 / view.scale, 0, 2 * Math.PI);
@@ -88,7 +95,9 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
         ctx.fill();
       }
     }
-    for (const record of records) trace(record.polygon, true, record.id === selected);
+    for (const record of records) {
+      trace(record.polygon, true, record.id === selected, savedLinks.get(record.id)?.link_status !== "confirmed");
+    }
     if (outline) trace(outline, false, true);
     if (ctx.fillText && records.length) {
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
@@ -109,6 +118,11 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
   }
 
   function refresh() {
+    if (selected !== lastSelection) {
+      lastSelection = selected;
+      candidate = canonical = null;
+      selectionChanged();
+    }
     const record = current();
     const canEdit = active();
     get("annotation-controls").disabled = !image;
@@ -119,7 +133,8 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     field("change").disabled = !canEdit || !record || Boolean(outline || editing);
     field("undo").disabled = !canEdit || (outline ? !outline.length : !undo.length);
     field("redo").disabled = !canEdit || (outline ? !outlineRedo.length : !redo.length);
-    for (const name of ["delete", "material", "review"]) field(name).disabled = !canEdit || !record || Boolean(outline);
+    for (const name of ["delete", "review"]) field(name).disabled = !canEdit || !record || Boolean(outline);
+    field("material").disabled = !canEdit || (!outline && !record);
     field("propose").disabled = field("confirm").disabled = !canEdit || !record || !candidate || Boolean(outline);
     field("unlink").disabled = !canEdit || !record?.gis_object_id || Boolean(outline);
     field("save").disabled = !canEdit || (outline ? outline.length < 3 : !dirty());
@@ -129,27 +144,61 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     list.replaceChildren(new Option("Select an outline", ""));
     records.forEach((entry, i) => list.add(new Option(number(i), entry.id)));
     list.value = selected ?? "";
-    field("material").value = record?.material ?? "unknown";
+    field("material").value = outline ? outlineMaterial : record?.material ?? "unknown";
     field("review").value = record?.review_status ?? "draft";
     const linked = record?.gis_object_id;
     const geometry = record?.gis_geometry_id;
     const reference = linkReferences.get(record?.id);
+    const roof = roofLinks[record?.id];
     const inventory = mapGroups[linked]?.inventory_id ?? reference?.inventory_id;
-    linkChanged(linked, geometry, inventory);
+    const savedLink = savedLinks.get(record?.id);
+    const pendingLink = savedLink?.gis_object_id !== linked || savedLink?.gis_geometry_id !== geometry
+      || savedLink?.link_status !== record?.link_status;
+    const shownLink = record?.link_status === "proposed" ? record : savedLink;
+    const shownId = shownLink?.gis_object_id;
+    const shownGeometry = shownLink?.gis_geometry_id;
+    const linkLabel = !shownId ? "No GIS link" : shownLink.link_status === "confirmed"
+      ? "Linked GIS object" : "Suggested candidate (not confirmed)";
+    const selectedOnMap = candidate && (candidate.id !== shownId || candidate.geometry?.id !== shownGeometry);
+    const linkStatus = [
+      shownId ? [linkLabel, labels.get(shownId), shownId].filter(Boolean).join(" · ") : linkLabel,
+      shownId === savedLink?.gis_object_id && reference?.feature_id != null && "Feature ID " + reference.feature_id,
+      shownGeometry && "GIS geometry " + shownGeometry,
+      shownGeometry === savedLink?.gis_geometry_id && reference?.geometry_reference?.feature_id != null
+        && "Geometry feature ID " + reference.geometry_reference.feature_id,
+      selectedOnMap && ["Selected GIS object (not yet linked)", candidate.label, candidate.feature_id,
+        candidate.id].filter((value) => value != null).join(" · "),
+      selectedOnMap && candidate.geometry && "Selected geometry " + candidate.geometry.id,
+      selectedOnMap && candidate.geometry?.feature_id != null
+        && "Selected geometry feature ID " + candidate.geometry.feature_id,
+      pendingLink && "GIS link change pending save",
+    ].filter(Boolean).join(" · ");
+    const gisConfirmed = savedLink?.link_status === "confirmed";
+    roofSelection({frame: Number.isInteger(index) && ready,
+      ready: Boolean(record && canEdit && !outline && !editing && !dirty()),
+      roof, annotation: record?.id, inventory: gisConfirmed ? inventory : null,
+      recording: recordingId, time: frameTimes[index]});
+    if (savedLink?.link_status === "confirmed") {
+      linkChanged(savedLink.gis_object_id, savedLink.gis_geometry_id,
+        mapGroups[savedLink.gis_object_id]?.inventory_id ?? reference?.inventory_id);
+    } else linkChanged();
     field("legend-summary").textContent = record
       ? [number(records.indexOf(record)), "Annotation " + record.id.slice(0, 8),
-        "GIS " + (reference?.feature_id ?? linked ?? "unlinked"),
-        "Inventory " + (inventory ?? "unassigned"), record.link_status].join(" · ")
+        linkStatus,
+        "Inventory " + (roof?.object.replace(/^inventory:/, "").slice(0, 8) ?? inventory ?? "unassigned"),
+        roof ? "Roof section " + roof.section.slice(0, 8) : "Roof section unassigned"].join(" · ")
       : "No annotation selected";
     field("legend-details").hidden = !record;
     field("legend-ids").textContent = record
-      ? ["Annotation " + record.id, linked && "GIS " + linked, inventory && "Inventory " + inventory]
+      ? ["Frame-local annotation number " + number(records.indexOf(record)), "Annotation UUID " + record.id,
+        linked && "Source GIS ID " + linked,
+        shownId === savedLink?.gis_object_id && reference?.feature_id != null && "Feature ID " + reference.feature_id,
+        geometry && "GIS geometry " + geometry,
+        (roof?.object ?? inventory) && "Canonical InventoryObject UUID " + (roof?.object ?? inventory),
+        roof && "RoofSection UUID " + roof.section]
         .filter(Boolean).join("\n") : "";
-    field("link").textContent = (linked
-      ? (record.link_status === "confirmed" ? "Confirmed " : "Proposed ") + (labels.get(linked) ?? "Unavailable GIS object")
-      : "No GIS link") + (geometry ? " · Geometry " + (labels.get(geometry) ?? geometry) : "")
-      + (candidate ? " · Map selection " + candidate.label : "")
-      + (candidate?.geometry ? " · Geometry " + candidate.geometry.label : "");
+    field("link").textContent = linkStatus;
+    field("link").setAttribute("data-state", shownLink?.link_status ?? "unlinked");
     field("link").title = field("link").textContent;
     const existing = inventory;
     const inventoryId = canonical?.inventory_id;
@@ -204,7 +253,7 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     change(records.map((entry) => entry.id === selected ? {...entry, ...fields} : entry));
   }
 
-  async function request(save, additions = null, action = null) {
+  async function request(save, additions = null, action = null, roofAction = null) {
     if (pending || index === undefined) return false;
     const controller = new AbortController();
     const operation = {controller};
@@ -226,7 +275,7 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
         method: "POST", headers: {"Content-Type": "application/json",
           "X-Workspace-Frame": recordingId + "/" + frameTimes[index]},
         body: JSON.stringify({revision, annotations: additions ? [...records, additions] : records,
-          ...(action ? {link_action: action} : {})}),
+          ...(action ? {link_action: action} : {}), ...(roofAction ? {roof_action: roofAction} : {})}),
       } : {signal: controller.signal};
       let response = await within(fetch(url, options));
       let result = await within(response.json());
@@ -246,11 +295,13 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
         selected = additions.id;
       }
       revision = result.revision;
+      roofLinks = result.roof_links ?? {};
       linkReferences = new Map(result.annotations.map(({id, gis_reference}) => [id, gis_reference]));
       records = result.annotations.map(({id, polygon, material, review_status, gis_object_id, link_status, gis_geometry_id}) =>
         ({id, polygon, material, review_status, gis_object_id, link_status,
           ...(gis_geometry_id ? {gis_geometry_id} : {})}));
       saved = JSON.stringify(records);
+      savedLinks = new Map(records.map((record) => [record.id, record]));
       if (!current()) selected = records[0]?.id ?? null;
       if (!save) {
         outline = null;
@@ -280,7 +331,7 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
   function saveChanges() {
     if (saving) return saving;
     if (!active() || (outline ? outline.length < 3 : !dirty())) return Promise.resolve(false);
-    const additions = outline && {id: outlineId, polygon: outline, material: "unknown", review_status: "draft",
+    const additions = outline && {id: outlineId, polygon: outline, material: outlineMaterial, review_status: "draft",
       gis_object_id: null, link_status: "unlinked"};
     saving = request(true, additions).finally(() => { saving = null; });
     return saving;
@@ -298,9 +349,12 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     canonical = null;
     editing = outline = drag = null;
     linkReferences.clear();
+    savedLinks.clear();
+    roofLinks = {};
     undo = [];
     redo = [];
     canvas.hidden = true;
+    compass();
     status("");
     refresh();
     return true;
@@ -438,6 +492,7 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     const anchor = image && view && photoOriginal(view, matrix(), center);
     turn = next;
     get("photo-rotation").textContent = turn * 90 + "°";
+    compass(index, turn * 90);
     if (anchor && !fitting) {
       const [x, y] = photoScreen({...view, x: 0, y: 0}, matrix(), anchor);
       view = {...view, x: center[0] - x, y: center[1] - y};
@@ -450,6 +505,7 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
   click("roof-new", () => {
     setPan(false);
     outline = [];
+    outlineMaterial = defaultMaterial;
     outlineId = crypto.randomUUID().replaceAll("-", "");
     outlineRedo = [];
     status("Click the roof corners, then choose Save.");
@@ -495,6 +551,11 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     } else restore(redo, undo);
   });
   function setLink(link_status, object) {
+    const savedLink = savedLinks.get(selected);
+    if (object && savedLink?.link_status === "confirmed" &&
+        (link_status !== "confirmed" || savedLink.gis_object_id !== object.id ||
+          savedLink.gis_geometry_id !== object.geometry?.id) &&
+        !window.confirm("Replace the confirmed GIS link after saving?")) return;
     update({gis_object_id: object?.id ?? null, link_status, gis_geometry_id: object?.geometry?.id});
   }
   function commitLink(unlink) {
@@ -521,6 +582,8 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
   }
   click("roof-propose", () => setLink("proposed", candidate));
   click("roof-confirm", () => setLink("confirmed", candidate));
+  click("roof-copy-ids", () => navigator.clipboard.writeText(field("legend-ids").textContent)
+    .then(() => status("Identifiers copied."), () => status("Select the identifiers to copy them.")));
   click("roof-unlink", () => {
     if (window.confirm("Remove the saved GIS link after confirming Save?")) setLink("unlinked");
   });
@@ -534,7 +597,10 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     selected = field("select").value || null;
     refresh();
   });
-  field("material").addEventListener("change", () => update({material: field("material").value}));
+  field("material").addEventListener("change", () => {
+    if (outline) outlineMaterial = field("material").value;
+    else update({material: field("material").value});
+  });
   field("review").addEventListener("change", () => update({review_status: field("review").value}));
   window.addEventListener("beforeunload", (event) => {
     if (dirty() || outline) {
@@ -549,6 +615,7 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
       index = frame;
       image = source;
       canvas.hidden = false;
+      compass(index, turn * 90);
       fit();
       request(false);
     },
@@ -568,7 +635,16 @@ function createAnnotationEditor(objects, recordingId, frameTimes) {
     onLink(callback) {
       linkChanged = callback;
     },
+    onSelectionChange(callback) { selectionChanged = callback; },
     onPersist(callback) { persisted = callback; },
+    onRoofSelection(callback) { roofSelection = callback; refresh(); },
+    async changeRoof(inventory, section, label, operator) {
+      const record = current();
+      if (!record || !active() || outline || editing || dirty() || saving) return false;
+      saving = request(true, null, null, {annotation: record.id, inventory, section, label, operator})
+        .finally(() => { saving = null; });
+      return saving;
+    },
     mapGroups(flags) { mapGroups = flags; refresh(); },
   };
 }
